@@ -13,6 +13,8 @@ from lab_common import (
     StudentTaskPending,
 )
 from students.algorithms import REFERENCE, page_replace
+from datetime import datetime, timezone
+import time
 
 
 def get_memory_info() -> dict:
@@ -276,6 +278,24 @@ def simulate_page_fault(algorithm="FIFO", frames=3, pages=None, seed=42) -> dict
     )
 
 
+def parse_proc_faults(text: str) -> dict:
+    """Accept the raw utf-8 string from /proc/PID/stat, and returns
+    {'minor_faults':int,'major_faults':int}.
+    """
+
+    rparen = text.rfind(")")
+    if rparen == -1:
+        raise ValueError("cannot find right parenthesis in the passed string")
+
+    rest = text[rparen + 1 :].split()
+    if len(rest) <= 9:
+        raise ValueError("incomplete /proc/PID/stat fields")
+    return {
+        "minor_faults": int(rest[7]),
+        "major_faults": int(rest[9]),
+    }
+
+
 def read_proc_faults(pid: int) -> dict:
     """【TODO M4a】解析/proc/PID/stat中的minor_faults、major_faults累计计数。
 
@@ -283,7 +303,22 @@ def read_proc_faults(pid: int) -> dict:
     整行直接split后用固定下标。调用者负责同用户检查；本函数不改内核计数。
     可自行另写纯文本解析函数，用包含特殊comm的短样本验证字段位置。
     """
-    raise StudentTaskPending("M4a", "students/memory.py:read_proc_faults")
+
+    if sys.platform.startswith("linux"):
+        path = f"/proc/{pid}/stat"
+
+        with open(path, encoding="utf-8", errors="replace") as file:
+            data = file.read()
+
+        return parse_proc_faults(data)
+
+    else:
+        raise NotImplementedError("the platform must be linux")
+
+
+def ensure_process_alive(proc: psutil.Process) -> None:
+    if not proc.is_running():
+        raise ValueError(f"process {proc.pid} exited or PID was reused")
 
 
 def sample_process_memory(pid: int, samples=3, interval=0.2) -> dict:
@@ -299,8 +334,71 @@ def sample_process_memory(pid: int, samples=3, interval=0.2) -> dict:
     duration(interval, 0.1, 0.5)
     proc = own_process(pid)
     # TODO：采样、存活和PID复用检查、计数差与局限说明。
-    raise StudentTaskPending("M4", "students/memory.py:sample_process_memory")
+
+    rows = []
+    linux = sys.platform.startswith("linux")
+    created_at = proc.create_time()
+
+    for i in range(samples):
+        ensure_process_alive(proc)
+        swap = psutil.swap_memory()
+        row = {
+            "sampled_at": datetime.now(timezone.utc).isoformat(),
+            "monotonic_seconds": time.monotonic(),
+            "rss_bytes": proc.memory_info().rss,
+            "system_swap_in_bytes": swap.sin,
+            "system_swap_out_bytes": swap.sout,
+        }
+
+        if linux:
+            flt = read_proc_faults(pid)
+            ensure_process_alive(proc)
+
+            row["minor_faults"] = flt["minor_faults"]
+            row["major_faults"] = flt["major_faults"]
+
+        rows.append(row)
+
+        if i < samples - 1:
+            time.sleep(interval)
+
+    keys = [
+        "monotonic_seconds",
+        "rss_bytes",
+        "system_swap_in_bytes",
+        "system_swap_out_bytes",
+    ]
+
+    units = {
+        "monotonic_seconds": "seconds",
+        "rss_bytes": "bytes",
+        "system_swap_in_bytes": "bytes",
+        "system_swap_out_bytes": "bytes",
+    }
+
+    if linux:
+        units["faults"] = "count"
+        keys += ["minor_faults", "major_faults"]
+
+    delta = {k: rows[-1][k] - rows[0][k] for k in keys}
+
+    return result(
+        source="psutil.Process.memory_info / swap_memory / /proc/PID/stat",
+        data={
+            "pid": pid,
+            "create_time": created_at,
+            "samples": rows,
+            "delta": delta,
+        },
+        kind="observation",
+        units=units,
+        limitations=[
+            "system swap sin/sout delta is global, not this process's private swap I/O",
+            "minor faults, major faults, and RSS changes must be distinguished and do not alone prove thrashing",
+            "actual elapsed time can differ slightly from interval * (samples - 1)",
+        ],
+    )
 
 
 if __name__ == "__main__":
-    print(analyze_memory_patterns([0, 1, 0, 2]))
+    pass
