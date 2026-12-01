@@ -2,6 +2,7 @@
 
 import os
 import re
+import sys
 
 from lab_common import (
     psutil,
@@ -144,24 +145,39 @@ def get_process_memory(pid: int, max_maps: int = 12) -> dict:
     integer(max_maps, 1, 20, "max_maps")
     proc = own_process(pid)
 
-    path = f"/proc/{pid}/smaps"
-    with open(path, "rb") as stream:
-        raw = stream.read(2_000_000)
+    limitations = [
+        "RSS includes shared pages and is not exclusively private memory.",
+        "Process information and mappings are collected at different instants.",
+        "The program was run in a non-linux machine so maps info is unavailable.",
+    ]
 
-    # cut because byte cap reached
-    byte_cap_reached = len(raw) == 2_000_000
-    if byte_cap_reached:
-        last_line = raw.rfind(b"\n")
-        raw = raw[: last_line + 1]
-
-    text = raw.decode(encoding="utf-8", errors="replace")
-
+    smaps_list = []
+    byte_cap_reached = False
     mapping_count = 0
-    for line in text.splitlines():
-        if re.match(r"^[0-9a-fA-F]+-[0-9a-fA-F]+\s", line):
-            mapping_count += 1
 
-    smaps_list = parse_smaps(text, limit=max_maps)
+    if sys.platform.startswith("linux"):
+        path = f"/proc/{pid}/smaps"
+        with open(path, "rb") as stream:
+            raw = stream.read(2_000_000)
+
+        # cut because byte cap reached
+        byte_cap_reached = len(raw) == 2_000_000
+        if byte_cap_reached:
+            last_line = raw.rfind(b"\n")
+            raw = raw[: last_line + 1]
+
+        text = raw.decode(encoding="utf-8", errors="replace")
+
+        for line in text.splitlines():
+            if re.match(r"^[0-9a-fA-F]+-[0-9a-fA-F]+\s", line):
+                mapping_count += 1
+
+        smaps_list = parse_smaps(text, limit=max_maps)
+
+        limitations.pop()
+        limitations.append(
+            "maps_partial indicates that the mapping list may be incomplete."
+        )
 
     return result(
         "psutil.Process.memory_info / /proc/PID/smaps",
@@ -176,11 +192,7 @@ def get_process_memory(pid: int, max_maps: int = 12) -> dict:
             "memory": "bytes",
             "maps": "KiB",
         },
-        limitations=[
-            "RSS includes shared pages and is not exclusively private memory.",
-            "Process information and mappings are collected at different instants.",
-            "maps_partial indicates that the mapping list may be incomplete.",
-        ],
+        limitations=limitations,
     )
 
 
@@ -194,9 +206,61 @@ def analyze_memory_patterns(pages: list[int] | None = None) -> dict:
     kind=simulation；单位分别为references与fraction。
     结果仅描述输入序列，不能由此认定当前真实程序的时间/空间局部性。
     """
+
     pages = REFERENCE if pages is None else pages
-    # TODO：校验序列、定义分母和无复用情况，再计算指标。
-    raise StudentTaskPending("M3", "students/memory.py:analyze_memory_patterns")
+
+    # validate length of input
+    if not isinstance(pages, (list, tuple)) or not 1 <= len(pages) <= 128:
+        raise ValueError("Number of elements in pages greater than 128.")
+
+    distinct_pages = 0
+    repeated_references = 0
+    interval = []
+    adjacent_page_count = 0
+    last_number = 0
+    last_seen = {}
+
+    for index, page in enumerate(pages):
+        page_number = integer(page, 0, 4095, "page_number")
+
+        if last_seen.get(page_number) is None:
+            distinct_pages += 1
+        else:
+            interval.append(index - last_seen[page_number])
+            repeated_references += 1
+
+        last_seen[page_number] = index
+
+        if index != 0 and abs(page_number - last_number) <= 1:
+            adjacent_page_count += 1
+
+        last_number = page_number
+
+    if len(pages) == 1:
+        adjacent_page_ratio = 0.0
+    else:
+        adjacent_page_ratio = adjacent_page_count / (len(pages) - 1)
+
+    if interval:
+        mean_reuse_interval = sum(interval) / len(interval)
+    else:
+        mean_reuse_interval = None
+
+    data = {
+        "length": len(pages),
+        "distinct_pages": distinct_pages,
+        "repeated_references": repeated_references,
+        "mean_reuse_interval": mean_reuse_interval,
+        "adjacent_page_ratio": adjacent_page_ratio,
+    }
+
+    return result(
+        source="pages",
+        data=data,
+        kind="simulation",
+        units={"reuse_interval": "references", "adjacent_page_ratio": "fraction"},
+        limitations=["结果仅描述输入序列，不能由此认定当前真实程序的时间/空间局部性。"],
+    )
 
 
 def simulate_page_fault(algorithm="FIFO", frames=3, pages=None, seed=42) -> dict:
@@ -236,3 +300,7 @@ def sample_process_memory(pid: int, samples=3, interval=0.2) -> dict:
     proc = own_process(pid)
     # TODO：采样、存活和PID复用检查、计数差与局限说明。
     raise StudentTaskPending("M4", "students/memory.py:sample_process_memory")
+
+
+if __name__ == "__main__":
+    print(analyze_memory_patterns([0, 1, 0, 2]))
