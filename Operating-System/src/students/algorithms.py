@@ -3,6 +3,17 @@
 from lab_common import integer, StudentTaskPending
 
 REFERENCE = [7, 0, 1, 2, 0, 3, 0, 4, 2, 3, 0, 3, 2]
+
+VALID_ALGORITHM = {
+    "FIFO",
+    "LRU",
+    "CLOCK",
+    "OPT",
+    "RANDOM",
+    "SECOND_CHANCE",
+    "HYBRID",
+}
+
 JOBS = [
     dict(id="A", arrival=0, burst=5),
     dict(id="B", arrival=1, burst=3),
@@ -34,7 +45,65 @@ def page_replace(pages, frames=3, algorithm="FIFO", seed=42) -> dict:
     integer(frames, 1, 16, "frames")
     integer(seed, 0, 2**32 - 1, "seed")
     # TODO：输入校验、策略状态与每次引用的轨迹。可分阶段完成各算法。
-    raise StudentTaskPending("A1", "students/algorithms.py:page_replace")
+
+    assumptions = ["pure simulation"]
+    if algorithm == "OPT":
+        assumptions.append("OPT uses future knowledge")
+
+    if not isinstance(pages, (list, tuple)) or not 1 <= len(pages) <= 128:
+        raise ValueError(
+            "pages must be a list or tuple with a length between 1 and 128 inclusive"
+        )
+
+    if algorithm not in VALID_ALGORITHM:
+        raise ValueError("unsupported algorithm")
+    else:
+        if algorithm not in {"FIFO", "LRU"}:
+            raise StudentTaskPending(
+                "A1", f"students/algorithms.py:page_replace:{algorithm}"
+            )
+
+    slots = []
+    log = []
+    faults = 0
+
+    pages = [integer(page, 0, 4095, "page") for page in pages]
+
+    for step, page in enumerate(pages, 1):
+        if page in slots:
+            hit = True
+            evicted = None
+            if algorithm == "LRU":
+                slots.remove(page)
+                slots.append(page)
+        else:
+            hit = False
+            faults += 1
+            evicted = None
+            if len(slots) == frames:
+                evicted = slots.pop(0)
+            slots.append(page)
+
+        log.append(
+            {
+                "step": step,
+                "page": page,
+                "hit": hit,
+                "evicted": evicted,
+                "frames": list(slots),
+            }
+        )
+
+    return {
+        "algorithm": algorithm,
+        "selected_algorithm": algorithm,
+        "seed": seed,
+        "frame_count": frames,
+        "faults": faults,
+        "fault_rate": faults / len(pages),
+        "log": log,
+        "assumptions": assumptions,
+    }
 
 
 def scheduler(jobs, algorithm="RR", quantum=2, boost_interval=20) -> dict:
