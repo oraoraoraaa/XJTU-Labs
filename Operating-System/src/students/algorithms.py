@@ -1,18 +1,11 @@
 """学生算法实现区：只提供契约、输入样例和约束，不含完整算法答案。"""
 
 from lab_common import integer, StudentTaskPending
+from collections import deque
+
+import json
 
 REFERENCE = [7, 0, 1, 2, 0, 3, 0, 4, 2, 3, 0, 3, 2]
-
-VALID_ALGORITHM = {
-    "FIFO",
-    "LRU",
-    "CLOCK",
-    "OPT",
-    "RANDOM",
-    "SECOND_CHANCE",
-    "HYBRID",
-}
 
 JOBS = [
     dict(id="A", arrival=0, burst=5),
@@ -26,6 +19,201 @@ DISK_OPS = [
     ("delete", "B", 0),
     ("create", "D", 7),
 ]
+
+
+def replace_fifo(pages: list, frames: int) -> dict:
+    slots = deque()
+    log = []
+    faults = 0
+    for step, page in enumerate(pages, 1):
+        if page in slots:
+            hit = True
+            evicted = None
+        else:
+            hit = False
+            evicted = None
+            faults += 1
+            if len(slots) == frames:
+                evicted = slots.popleft()
+
+            slots.append(page)
+
+        log.append(
+            {
+                "step": step,
+                "page": page,
+                "hit": hit,
+                "evicted": evicted,
+                "frames": list(slots),
+            }
+        )
+
+    return {
+        "frame_count": frames,
+        "faults": faults,
+        "fault_rate": faults / len(pages),
+        "log": log,
+    }
+
+
+def replace_lru(pages: list, frames: int) -> dict:
+    slots = deque()
+    log = []
+    faults = 0
+    for step, page in enumerate(pages, 1):
+        if page in slots:
+            hit = True
+            evicted = None
+            slots.remove(page)
+            slots.append(page)
+        else:
+            hit = False
+            evicted = None
+            faults += 1
+            if len(slots) == frames:
+                evicted = slots.popleft()
+
+            slots.append(page)
+
+        log.append(
+            {
+                "step": step,
+                "page": page,
+                "hit": hit,
+                "evicted": evicted,
+                "frames": list(slots),
+            }
+        )
+
+    return {
+        "frame_count": frames,
+        "faults": faults,
+        "fault_rate": faults / len(pages),
+        "log": log,
+    }
+
+
+def replace_opt(pages: list, frames: int) -> dict:
+    slots = []
+    faults = 0
+    log = []
+
+    for step, page in enumerate(pages, 1):
+        if page in slots:
+            hit = True
+            evicted = None
+        else:
+            hit = False
+            evicted = None
+            faults += 1
+
+            if len(slots) == frames:
+                future = pages[step:]
+                furthest_distance = -1
+                furthest = slots[0]
+                for p in slots:
+                    try:
+                        distance = future.index(p)
+                    except ValueError:
+                        distance = float("inf")
+
+                    if distance > furthest_distance:
+                        furthest_distance = distance
+                        furthest = p
+
+                    if furthest_distance == float("inf"):
+                        break
+
+                slots.remove(furthest)
+                evicted = furthest
+
+            slots.append(page)
+
+        log.append(
+            {
+                "step": step,
+                "page": page,
+                "hit": hit,
+                "evicted": evicted,
+                "frames": list(slots),
+            }
+        )
+
+    return {
+        "frame_count": frames,
+        "faults": faults,
+        "fault_rate": faults / len(pages),
+        "log": log,
+    }
+
+
+def replace_clock(pages: list, frames: int) -> dict:
+
+    slots = []
+    faults = 0
+    log = []
+    ref_bits = [0] * frames
+    hand = 0
+
+    for step, page in enumerate(pages, 1):
+        try:
+            idx = slots.index(page)
+            hit = True
+            evicted = None
+            cleared_slots = []
+            ref_bits[idx] = 1
+
+        except ValueError:
+            hit = False
+            faults += 1
+            cleared_slots = []
+
+            if len(slots) == frames:
+                while ref_bits[hand] == 1:
+                    ref_bits[hand] = 0
+                    cleared_slots.append(hand)
+                    hand = (hand + 1) % frames
+
+                evicted = slots[hand]
+                slots[hand] = page
+                ref_bits[hand] = 1
+                hand = (hand + 1) % frames
+            else:
+                evicted = None
+                slots.append(page)
+                ref_bits[len(slots) - 1] = 1
+                hand = (hand + 1) % frames
+
+        log.append(
+            {
+                "step": step,
+                "page": page,
+                "hit": hit,
+                "evicted": evicted,
+                "frames": list(slots),
+                "reference_bits": list(ref_bits),
+                "hand": hand,
+                "cleared_slots": cleared_slots,
+            }
+        )
+
+    return {
+        "frame_count": frames,
+        "faults": faults,
+        "fault_rate": faults / len(pages),
+        "log": log,
+    }
+
+
+VALID_ALGORITHM = {
+    "FIFO": replace_fifo,
+    "LRU": replace_lru,
+    "CLOCK": replace_clock,
+    "OPT": replace_opt,
+    "RANDOM": None,
+    "SECOND_CHANCE": None,
+    "HYBRID": None,
+}
 
 
 def page_replace(pages, frames=3, algorithm="FIFO", seed=42) -> dict:
@@ -46,10 +234,6 @@ def page_replace(pages, frames=3, algorithm="FIFO", seed=42) -> dict:
     integer(seed, 0, 2**32 - 1, "seed")
     # TODO：输入校验、策略状态与每次引用的轨迹。可分阶段完成各算法。
 
-    assumptions = ["pure simulation"]
-    if algorithm == "OPT":
-        assumptions.append("OPT uses future knowledge")
-
     if not isinstance(pages, (list, tuple)) or not 1 <= len(pages) <= 128:
         raise ValueError(
             "pages must be a list or tuple with a length between 1 and 128 inclusive"
@@ -58,52 +242,26 @@ def page_replace(pages, frames=3, algorithm="FIFO", seed=42) -> dict:
     if algorithm not in VALID_ALGORITHM:
         raise ValueError("unsupported algorithm")
     else:
-        if algorithm not in {"FIFO", "LRU"}:
+        if not VALID_ALGORITHM[algorithm]:
             raise StudentTaskPending(
                 "A1", f"students/algorithms.py:page_replace:{algorithm}"
             )
 
-    slots = []
-    log = []
-    faults = 0
-
     pages = [integer(page, 0, 4095, "page") for page in pages]
 
-    for step, page in enumerate(pages, 1):
-        if page in slots:
-            hit = True
-            evicted = None
-            if algorithm == "LRU":
-                slots.remove(page)
-                slots.append(page)
-        else:
-            hit = False
-            faults += 1
-            evicted = None
-            if len(slots) == frames:
-                evicted = slots.pop(0)
-            slots.append(page)
+    result = VALID_ALGORITHM[algorithm](pages, frames)
 
-        log.append(
-            {
-                "step": step,
-                "page": page,
-                "hit": hit,
-                "evicted": evicted,
-                "frames": list(slots),
-            }
-        )
+    # prepare return
+    assumptions = ["pure simulation"]
+    if algorithm == "OPT":
+        assumptions.append("OPT uses future knowledge")
 
-    return {
-        "algorithm": algorithm,
-        "selected_algorithm": algorithm,
-        "seed": seed,
-        "frame_count": frames,
-        "faults": faults,
-        "fault_rate": faults / len(pages),
-        "log": log,
-        "assumptions": assumptions,
-    }
+    result["algorithm"] = algorithm
+    result["selected_algorithm"] = algorithm
+    result["seed"] = seed
+    result["assumptions"] = assumptions
+
+    return result
 
 
 def scheduler(jobs, algorithm="RR", quantum=2, boost_interval=20) -> dict:
