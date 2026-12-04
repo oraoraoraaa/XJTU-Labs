@@ -1,0 +1,659 @@
+\documentclass[12pt,a4paper,fontset=mac]{ctexart}
+\usepackage[margin=2.2cm]{geometry}
+\usepackage{graphicx,booktabs,amsmath,float,xcolor,listings}
+\usepackage{longtable,array,caption}
+\usepackage[hidelinks]{hyperref}
+\setCJKmonofont{PingFang SC}
+\graphicspath{{images/}}
+\setlength{\emergencystretch}{2em}
+\setlength{\parskip}{0.25em}
+\renewcommand{\arraystretch}{1.18}
+\captionsetup{font=small,labelfont=bf}
+\lstset{language=C++,basicstyle=\ttfamily\footnotesize,
+ keywordstyle=\color{blue!70!black},commentstyle=\color{green!40!black},
+ stringstyle=\color{orange!60!black},showstringspaces=false,breaklines=true,
+ breakatwhitespace=false,columns=fullflexible,keepspaces=true,frame=single,
+ tabsize=4,numbers=left,numberstyle=\tiny\color{gray},numbersep=6pt,
+ xleftmargin=1em,aboveskip=0.8em,belowskip=0.8em}
+
+\newcommand{\reporttitle}{实验四：乱序执行与分支预测}
+\newcommand{\subtask}{发射宽度、核内队列瓶颈转移、分支预测机制对比与延迟更新定位}
+\newcommand{\authname}{姓名}
+\newcommand{\authid}{学号}
+\newcommand{\class}{班级}
+
+\title{\reporttitle\\[0.4em]\large\subtask}
+\author{\small\authname：\underline{李祥熙}\quad
+\authid：\underline{2234412799}\quad\class：\underline{计算机2301}}
+\date{2026年12月2日}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+本实验基于 gem5 v25.0.0.1（RISC-V SE 模式），围绕量化推理负载 \texttt{qnn}（8 样本、随机种子 2799）与同构控制流测试负载 \texttt{branchy}（$n=4096,\ \text{iters}=50$，同一份循环机器码配合随机、已排序、周期 7 三种数组分布），系统剖析乱序超标量处理器（\texttt{RiscvO3CPU}）内部发射宽度、ROB/LQ/IQ 队列、方向分支预测器及分支目标缓冲（BTB）对性能的影响。实验表明：（1）在 \texttt{qnn} 上，发射宽度从 1 增至 8 带来 $5.292\times$ 加速，访存级并行度 \texttt{l1d\_mlp} 从 3.904 升至 15.769（$4.039\times$），瓶颈由前端带宽转向后端 LQ（$212\,524$ 次满阻塞）与 IQ（$67\,144$ 次）；遵循“每次仅放开当前最先受限资源”原则逐级扩容，瓶颈按 $\text{宽度} \to \text{LQ} \to \text{IQ} \to \text{ROB}$ 顺序迁移，其中默认 \texttt{LQ=32} 对 \texttt{IQ} 扩容的掩盖效应经无 \texttt{--lq 64} 对照组实证；（2）在 \texttt{qnn} 极低误预测率（$\le 0.20\%$）下，6 种分支预测器性能差异仅约 $0.2\%$--$1.0\%$，而在 \texttt{branchy} 周期 7 模式上，PC 索引两位计数器 \texttt{local} 的周期数高达带历史预测器的 $12.56\times$--$12.58\times$；（3）针对 \texttt{local} 在周期 7 上实测总误预测率（$42.85\%$，折算内层 \texttt{if} 为 $6/7$）高于课本手推值（$28.56\%$，内层 $4/7$）的 $1.500\times$ 差异，通过可检验假设、\texttt{mode 2} 与随机 \texttt{mode 0} 对照宽度扫描（\texttt{width=2->4} 反而变慢 $12.75\%$）以及核对 \texttt{2bit\_local.cc}、\texttt{fetch.cc}、\texttt{bpred\_unit.cc} 源码，定位出乱序核将 \texttt{localCtrs} 更新推迟至 \texttt{commit} 阶段、导致窄循环连续实例读到过期计数器的微体系结构机制；（4）BTB 容量拐点在 \texttt{qnn} 上为 32 项（匹配 ROI 仅约 10 条静态控制指令的反汇编统计），综合扩容所有核内资源后加速比达 $1.213\times$（$+21.34\%$）并趋于饱和，指明必须转向减少指令条数的定制指令优化（实验五）；最后结合 \texttt{timing} 阻塞核验证了实验三思考题 6 排名不变的预测并诚实修正了其加速比上升的错误预期。
+\end{abstract}
+
+\clearpage
+\tableofcontents
+\newpage
+
+\section{实验目的与原理基础}
+\subsection{实验环境与基线参数}
+实验主机为 Apple M4（16 GiB 内存，macOS），仿真器为 gem5 v25.0.0.1（RISC-V SE 模式），全部随机数种子均取学号后四位 \texttt{2799}。依据实验指导约定，测量波动约 $0.01\%$，凡差异小于 $0.1\%$ 的对比均如实判定为“无明显差别”。\texttt{branchy} 二进制通过 \texttt{bench/build.sh}（Colima Linux 容器内 \texttt{riscv64-linux-gnu-gcc -O2 -static} 配合 64B 对齐参数）交叉编译生成。\texttt{RiscvO3CPU} 默认基线参数见表~\ref{tab:baseline}。
+
+\begin{table}[H]\centering\small
+\caption{gem5 \texttt{RiscvO3CPU} 默认基线参数（未显式覆盖参数时适用）}\label{tab:baseline}
+\begin{tabular}{lll}\toprule
+配置项 & 默认值 & 说明 \\\midrule
+各级流水线宽度（\texttt{--width}） & 8 & fetch/decode/rename/dispatch/issue/commit/squash 均为 8 \\
+重排序缓冲（\texttt{--rob}） & 192 & \texttt{numROBEntries}，容纳全部在飞指令 \\
+发射队列（\texttt{--iq}） & 64 & \texttt{numIQEntries}，待发射指令队列（发射后立即释放） \\
+访存队列（\texttt{--lq / --sq}） & 32 / 32 & Load/Store 队列，保持到指令按序提交时才释放 \\
+物理整数寄存器（\texttt{--int-regs}） & 256 & \texttt{numPhysIntRegs} \\
+分支预测器与 BTB & \texttt{tournament} / 4096 & 竞赛式方向预测器与直接映射 BTB \\\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{核心原理与研究主线}
+\begin{enumerate}
+  \item \textbf{核内队列释放时机与 \texttt{FullEvents} 判定：}IQ 表项在指令发射到功能单元后立即释放，周转较快；而 ROB 与 LQ 表项必须等到指令按程序顺序提交（commit）后才释放。遇到 L1/L2 失效的长延迟 \texttt{load} 在数据返回并提交前持续占据 1 个 ROB 项与 1 个 LQ 项。每组配置仅观察同一队列在不同配置下 \texttt{FullEvents}（\texttt{rob\_full\_events}、\texttt{iq\_full\_events}、\texttt{lq\_full\_events}、\texttt{sq\_full\_events}）的变化趋势与主导队列迁移，不跨队列直接比较绝对数值，也不除以 \texttt{cycles}。
+  \item \textbf{访存级并行度（MLP）与延迟隐藏：}\texttt{l1d\_mlp = l1d\_misses / l1d\_mshr\_misses} 度量每次下级 MSHR 取块期间并行等待的失效 \texttt{load} 数，是将队列容量与乱序性能相联结的关键中间变量。
+  \item \textbf{分支预测的两大部件与误预测代价：}方向预测器决定“跳/不跳”，BTB 提供目标地址；单次误预测作废的指令数正比于 $\text{流水线深度} \times \text{发射宽度}$，使用 \texttt{squashed\_insts} 与 \texttt{squash\_ratio = squashed\_insts / insts} 量化冲刷开销，区分方向误预测（\texttt{bp\_miss\_predictor}）与 BTB 缺失（\texttt{bp\_miss\_btb}）。
+\end{enumerate}
+
+\section{实验过程、核心机制与结果分析}
+
+\subsection{任务 1：改变发射宽度（\texttt{lab4\_width}）}
+\subsubsection{动手前预测表}
+在运行 \texttt{width=1,2,4,8} 扫描前，依据流水线宽度与队列释放原理填写表~\ref{tab:t1_pred}。
+
+\begin{table}[H]\centering\small
+\caption{任务 1 动手前预测表（基于 §1.2--§1.4 原理独立填写）}\label{tab:t1_pred}
+\begin{tabular}{p{6.2cm}p{8.2cm}}\toprule
+预测问题 & 动手前预测与依据 \\\midrule
+发射宽度从 1 增至 8，IPC 大约提升多少倍？ & 约 $4.5\times$--$6\times$（显著低于 8 倍）。\texttt{qnn} 内积循环存在 \texttt{acc += ...} 数据相关，且受 L1D 缺失延迟与核内队列容量限制。 \\
+\texttt{width=1} 时哪张队列出现满阻塞？ & 四张队列均不会满（\texttt{FullEvents} 全为 0）。前端每拍最多派发 1 条指令，后端有充足周期消化未决指令，达不到 ROB(192)/IQ(64)/LQ(32)/SQ(32) 上限。 \\
+\texttt{width=8} 时哪张队列最先成为瓶颈？ & LQ（32 项）与 IQ（64 项）。98 KiB \texttt{w1} 造成大量 L1D 失效，长延迟 \texttt{load} 滞留并填满 32 项 LQ。 \\
+\texttt{l1d\_mlp} 随宽度如何变化及原因？ & 单调大幅上升。\texttt{width} 加宽使处理器能在前一次 L1D 缺失尚未返回时更快向前取指派发后续相邻字节 \texttt{load}，把同一缓存行乃至多行访存重叠在一起。 \\\bottomrule
+\end{tabular}
+\end{table}
+
+\subsubsection{实测结果与分析}
+表~\ref{tab:t1_data} 汇总了 \texttt{lab4\_width.csv} 的实测指标，图~\ref{fig:fig1}(a) 直观展示了周期数、IPC 与 \texttt{l1d\_mlp} 的同步演变。
+
+\begin{table}[H]\centering\footnotesize\setlength{\tabcolsep}{4pt}
+\caption{任务 1：\texttt{qnn}（\texttt{8 2799}）下不同发射宽度的性能与队列阻塞统计（\texttt{lab4\_width.csv}）}\label{tab:t1_data}
+\begin{tabular}{rrrrrrrrrr}\toprule
+\texttt{width} & \texttt{cycles} & \texttt{ipc} & \texttt{rob\_full} & \texttt{iq\_full} & \texttt{lq\_full} & \texttt{sq\_full} & \texttt{l1d\_mlp} & \texttt{load\_to\_use} & \texttt{sq\_ratio} \\\midrule
+1 & 5,832,028 & 0.995 & 0 & 0 & 0 & 0 & 3.904 & 4.341 & 0.0018 \\
+2 & 3,338,674 & 1.737 & 0 & 2,961 & 0 & 0 & 4.985 & 4.471 & 0.0016 \\
+4 & 1,707,414 & 3.397 & 0 & 16,931 & 10,326 & 237 & 9.837 & 5.380 & 0.0049 \\
+8 & 1,102,090 & 5.263 & 0 & 67,144 & 212,524 & 0 & 15.769 & 5.944 & 0.0081 \\\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]\centering
+\includegraphics[width=0.98\textwidth]{fig1_width_queues.png}
+\caption{任务 1 与任务 2a/2b：(a) 发射宽度对执行周期与 \texttt{l1d\_mlp} 的影响；(b) ROB 容量与 \texttt{ROBFullEvents} 收敛；(c) LQ 容量与 \texttt{l1d\_mlp} 折线（任务 2b 必绘图）。}\label{fig:fig1}
+\end{figure}
+
+\begin{enumerate}
+  \item \textbf{实际 IPC 提升与亚线性原因：}宽度从 1 扩大到 8，IPC 从 $0.99464$ 升至 $5.26342$，实际提升 \textbf{5.292 倍}（周期从 $5\,832\,028$ 降至 $1\,102\,090$），未能按 8 倍线性增长。原因在于：（i）\texttt{dot\_i8()} 存在循环携带累加依赖链；（ii）32 KiB L1D 容纳不下 98 KiB 权重矩阵 \texttt{w1}，存在 $12\,828$ 次 L1D MSHR 失效，\texttt{load\_to\_use} 从 $4.341$ 拍增至 $5.944$ 拍；（iii）分支冲刷比例 \texttt{squash\_ratio} 随宽度从 $0.0018$ 升至 $0.0081$；更重要的是宽核在 \texttt{width=8} 时迅速触及后端 LQ 与 IQ 容量天花板。
+  \item \textbf{四列 \texttt{FullEvents} 对比：}\texttt{width=1} 时四列全为 0，说明 \texttt{rename} 级从未因后端队列满而停顿。此时每周期前端最多输入 1 条指令，后端队列消化速度足以跟上输入速度，\textbf{限制流水线吞吐率的因素是前后端 1 发射带宽上限以及程序串行数据依赖链}。随着宽度加宽至 4 和 8，后端排队需求急剧放大，\texttt{lq\_full\_events} 骤升至 $212\,524$，\texttt{iq\_full\_events} 升至 $67\,144$。
+  \item \textbf{\texttt{l1d\_mlp} 提升与延迟隐藏机制：}\texttt{l1d\_mlp} 从 \texttt{width=1} 的 $3.904$ 提升到 \texttt{width=8} 的 $15.769$（\textbf{4.039 倍}）。增大发射宽度使乱序窗在一次长延迟读失效等待返回期间，能迅速把同一缓存行内及后续跨迭代的多条独立 \texttt{load} 指令提前取指、重命名并送入 MSHR，依靠大规模重叠访存等待时间（延迟隐藏）压低停顿占比，从而推动性能实现 5.29 倍跃升。
+  \item \textbf{一句话瓶颈转移总结：}宽度从 1 增加到 8 后，性能瓶颈从\textbf{受限于前端/流水线 1 发射带宽上限}转移到了\textbf{后端 Load 队列（\texttt{lq\_full\_events} = $212\,524$）与发射队列（\texttt{iq\_full\_events} = $67\,144$）容量限制}。
+\end{enumerate}
+
+\subsection{任务 2：核内队列与瓶颈转移（ROB / LQ / IQ）}
+
+\subsubsection{任务 2a：调整 ROB 容量（\texttt{lab4\_rob}）}
+\textbf{动手前预测：}基于任务 1 中基线 \texttt{width=8} 下的统计数据（\texttt{rob\_full\_events = 0}，\texttt{lq\_full\_events = 212,524}，\texttt{iq\_full\_events = 67,144}），预测在默认基线（\texttt{rob=192}）上继续增大 ROB 容量至 384 \textbf{不会}缩短执行周期；相反，当 ROB 远小于 192（如 32、64）时会构成主要瓶颈并严重拖慢执行。
+
+表~\ref{tab:t2a_data} 与图~\ref{fig:fig1}(b) 给出 \texttt{lab4\_rob.csv} 的完整整数周期与各队列阻塞次数。
+
+\begin{table}[H]\centering\small
+\caption{任务 2a：ROB 容量扫描结果（\texttt{lab4\_rob.csv}）}\label{tab:t2a_data}
+\begin{tabular}{rrrrrrrr}\toprule
+\texttt{rob} & \texttt{cycles} & \texttt{ipc} & \texttt{rob\_full\_events} & \texttt{iq\_full\_events} & \texttt{lq\_full\_events} & \texttt{l1d\_mlp} & \texttt{load\_to\_use} \\\midrule
+32 & 2,495,348 & 2.325 & 631,919 & 0 & 0 & 4.985 & 4.857 \\
+64 & 1,564,401 & 3.708 & 336,558 & 0 & 0 & 9.738 & 5.317 \\
+128 & 1,101,666 & 5.265 & 2,404 & 65,091 & 211,033 & 15.770 & 5.944 \\
+192 & 1,102,090 & 5.263 & 0 & 67,144 & 212,524 & 15.769 & 5.944 \\
+384 & 1,102,090 & 5.263 & 0 & 67,144 & 212,524 & 15.769 & 5.944 \\\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{enumerate}
+  \item \textbf{周期数的直接对比：}ROB 从 32 增加到 128 时，执行周期从 $2\,495\,348$ 大幅降至 $1\,101\,666$（减少 $1\,393\,682$ 个周期，降幅 \textbf{55.85\%}），证明 ROB 在支撑乱序深度方面起到了至关重要的核心作用。而从默认 192 增加到 384 时，两者执行周期数\textbf{完全相同（同为 $1\,102\,090$，差值为 0）}，扩容没有任何性能收益。（另外 128 到 192 仅差 $424$ 拍即 $0.038\%$，处于 $0.1\%$ 噪声阈值内。）
+  \item \textbf{为何 \texttt{rob=192} 增至 \texttt{384} 周期完全不变：}\texttt{rob=192} 和 \texttt{rob=384} 下的 \texttt{rob\_full\_events} 均为 \textbf{0}。按 §1.3 判定法，\texttt{FullEvents} 为 0 意味着该队列从未填满，限制前端重命名级的阻塞完全来自其他先一步满载的队列（LQ 与 IQ）。对已非当前瓶颈的 ROB 继续扩容不会改变执行流，因此绝对不能误写成“ROB 没有用”——准确结论是\textbf{ROB 在 32--128 区间性能贡献极其显著，但在默认 192 容量下当前已不再是瓶颈}。
+  \item \textbf{瓶颈转移填空：}从 \texttt{rob=64} 增至 \texttt{rob=128} 时，\texttt{rob\_full\_events} 由 $336\,558$ 暴跌至 $2\,404$，而 \texttt{lq\_full\_events} 由 0 增至 $211\,033$、\texttt{iq\_full\_events} 由 0 增至 $65\,091$。因此：
+  “ROB 从 64 增加到 128 后，主要瓶颈从 \underline{\textbf{ROB（重排序缓冲）}} 转移到了 \underline{\textbf{LQ（Load 队列）与 IQ（发射队列）}}。”
+\end{enumerate}
+
+\subsubsection{任务 2b：调整 LQ 容量与 \texttt{l1d\_mlp} 定量分析（\texttt{lab4\_lq}）}
+保持其余参数为默认值（ROB=192，IQ=64），扫描 Load Queue（LQ）容量得到的统计见表~\ref{tab:t2b_data}，\texttt{l1d\_mlp} 随 \texttt{lq} 变化的折线已在图~\ref{fig:fig1}(c) 中给出。
+
+\begin{table}[H]\centering\small
+\caption{任务 2b：LQ 容量扫描与 MLP 定量变化（\texttt{lab4\_lq.csv}）}\label{tab:t2b_data}
+\begin{tabular}{rrrrrrrrr}\toprule
+\texttt{lq} & \texttt{cycles} & \texttt{ipc} & \texttt{lq\_full} & \texttt{sq\_full} & \texttt{iq\_full} & \texttt{rob\_full} & \texttt{l1d\_mlp} & \texttt{l1d\_misses} \\\midrule
+8 & 2,698,253 & 2.150 & 1,647,729 & 259 & 31,909 & 0 & 3.993 & 51,223 \\
+16 & 1,657,634 & 3.499 & 555,080 & 259 & 31,911 & 0 & 7.960 & 102,105 \\
+32 & 1,102,090 & 5.263 & 212,524 & 0 & 67,144 & 0 & 15.769 & 202,290 \\
+64 & 1,012,121 & 5.731 & 0 & 259 & 130,662 & 222 & 15.746 & 201,989 \\
+128 & 1,012,121 & 5.731 & 0 & 259 & 130,662 & 222 & 15.746 & 201,989 \\\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{enumerate}
+  \item \textbf{LQ 32 增至 64 的收益：}LQ 从默认 32 增至 64，执行周期从 $1\,102\,090$ 降至 $1\,012\,121$，净减少 \textbf{89,969 个周期}，相对缩短比例为 \textbf{8.16\%}（同时 \texttt{lq\_full\_events} 由 $212\,524$ 归零，而 \texttt{iq\_full\_events} 从 $67\,144$ 翻倍至 $130\,662$）。
+  \item \textbf{LQ 64 增至 128 不变的原因：}从 \texttt{lq=64} 增至 \texttt{lq=128}，执行周期数\textbf{完全保持 $1\,012\,121$ 不变}，因为 \texttt{lq=64} 时 \texttt{lq\_full\_events} 已经降为 0，LQ 彻底脱离瓶颈状态，性能限制完全转移到仍发生 $130\,662$ 次满阻塞的 IQ 上。
+  \item \textbf{\texttt{l1d\_mlp} 与 \texttt{lq} 的定量关系及原理解释：}由表~\ref{tab:t2b_data} 与图~\ref{fig:fig1}(c) 可见，在 \texttt{lq = 8, 16, 32} 阶段，\texttt{l1d\_mlp} 分别为 \textbf{3.993、7.960、15.769}，几乎严格满足线性比例关系 $\texttt{l1d\_mlp} \approx 0.50 \times \texttt{LQEntries}$（$3.993/8 = 0.499$，$7.960/16 = 0.498$，$15.769/32 = 0.493$）。这是因为在 \texttt{dot\_i8()} 顺序逐字节访存下，同一时刻存在少量非重叠或双向量（\texttt{w1} 与 \texttt{xbuf}）加载流：L1D 失效的 \texttt{load} 依 §1.2 机制\textbf{在数据返回并按序提交前持续占据 LQ 表项}，且由于 1 次 MSHR 失效对应约 16 次相邻 \texttt{int8} 失效次级引用（分母 \texttt{l1d\_mshr\_misses} 恒为 $12\,828$），当 \texttt{LQEntries = 8} 或 $16$ 时，LQ 很快被同一次失效流上的未提交 \texttt{load} 填满并阻塞重命名级，直接把每条缺失块可重叠加队的 \texttt{load} 数上限锁死在 \texttt{LQ} 容量的一半左右，从而把 \texttt{l1d\_misses} 与 \texttt{l1d\_mlp} 同比限缩在 $51\,223/3.993 \to 102\,105/7.960 \to 202\,290/15.769$。当 \texttt{lq} 扩至 64 后，L1D 与 L2 流水/MSHR 本身的自然重叠度饱和于 $\approx 15.75$，不再受 LQ 容量卡死。
+\end{enumerate}
+
+\subsubsection{任务 2c：先放开 LQ 再调整 IQ 及必做对照组（\texttt{lab4\_iq} vs \texttt{lab4\_iq\_nolq}）}
+按照“每次仅放开当前最主要瓶颈”原则，在 \texttt{--lq 64} 下扫描 IQ 容量（\texttt{lab4\_iq}），并严格补充去掉 \texttt{--lq 64} 的必做对照组（\texttt{lab4\_iq\_nolq}）。两组结果并排见表~\ref{tab:t2c_data} 与图~\ref{fig:fig2}。
+
+\begin{table}[H]\centering\small
+\caption{任务 2c：先放开 LQ=64 再扩 IQ 与默认 LQ=32 必做对照组并排对比}\label{tab:t2c_data}
+\begin{tabular}{r|rrrr|rrrr}\toprule
+& \multicolumn{4}{c|}{实验组：\texttt{--lq 64}（\texttt{lab4\_iq.csv}）} & \multicolumn{4}{c}{对照组：默认 \texttt{LQ=32}（\texttt{lab4\_iq\_nolq.csv}）} \\
+\texttt{iq} & \texttt{cycles} & \texttt{iq\_full} & \texttt{rob\_full} & \texttt{lq\_full} & \texttt{cycles} & \texttt{iq\_full} & \texttt{rob\_full} & \texttt{lq\_full} \\\midrule
+16 & 2,386,279 & 1,192,200 & 0 & 0 & 2,386,279 & 1,192,200 & 0 & 0 \\
+32 & 1,434,608 & 371,155 & 0 & 0 & 1,434,744 & 370,980 & 0 & 174 \\
+64 & 1,012,121 & 130,662 & 222 & 0 & 1,102,090 & 67,144 & 0 & 212,524 \\
+128 & 975,199 & 31,400 & 67,715 & 0 & 1,102,121 & 31,477 & 155 & 248,901 \\\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]\centering
+\includegraphics[width=0.95\textwidth]{fig2_iq_control_bottleneck.png}
+\caption{任务 2c：(a) 放开 \texttt{--lq 64} 与默认 \texttt{LQ=32} 下 IQ 扩容周期数对比；(b) \texttt{LQ} 掩盖效应与 \texttt{IQ=128} 时 \texttt{ROBFullEvents} 接管轨迹。}\label{fig:fig2}
+\end{figure}
+
+\begin{enumerate}
+  \item \textbf{为什么必须先放开 LQ（必做对照分析）：}在默认 \texttt{LQ=32} 对照组中，当 \texttt{iq=16, 32} 时，IQ 先于 LQ 填满（\texttt{iq\_full = 1,192,200 / 370,980}，\texttt{lq\_full = 0 / 174}），故两组曲线在 16 和 32 处几乎重合；然而一旦 \texttt{iq} 增至 64 及 128，对照组中的 32 项 LQ 先行写满并反超成主导阻塞（\texttt{lq\_full\_events} 飙升至 $212\,524 \to 248\,901$），导致 IQ 从 64 扩到 128 时执行周期不仅未能缩短反而几乎凝滞在 $1\,102\,090 \to 1\,102\,121$（差值仅 31 拍 $\approx 0.003\%$，属噪声）。反观放开 \texttt{--lq 64} 的实验组，\texttt{iq 64 -> 128} 的真实潜力不再被前序 LQ 瓶颈掩盖，额外释放出 $36\,922$ 周期的加速，同时 \texttt{l1d\_mlp} 进一步由 $15.746$ 攀升至 $16.744$。这证明多参数探索必须逐层解除最先受限资源，否则后续调优收益会被前级瓶颈完全遮蔽。
+  \item \textbf{各阶段缩减周期与 \texttt{iq=128} 最大阻塞队列：}在 \texttt{--lq 64} 基础上：
+    \begin{itemize}
+      \item \texttt{iq 16 -> 32} 减少 \textbf{951,671} 个周期（$2\,386\,279 \to 1\,434\,608$）；
+      \item \texttt{iq 32 -> 64} 减少 \textbf{422,487} 个周期（$1\,434\,608 \to 1\,012\,121$）；
+      \item \texttt{iq 64 -> 128} 减少 \textbf{36,922} 个周期（$1\,012\,121 \to 975\,199$，降幅 $3.65\%$）。
+      \item 当 \texttt{iq = 128} 时，\texttt{rob\_full\_events} 由 $222$ 骤升至 \textbf{67,715}，超过 \texttt{iq\_full\_events}（$31\,400$），成为此时新出现的首要瓶颈信号。
+    \end{itemize}
+  \item \textbf{瓶颈迁移图（综合任务 1 至任务 2c）：}
+\begin{verbatim}
+宽度=1 : 前端发射宽度受限 (FullEvents = 0)
+   |  宽度扩至 8
+   v
+宽度=8 : LQ (lq_full = 212,524) + IQ (iq_full = 67,144)
+   |  LQ 加到 64 (lq_full -> 0)
+   v
+LQ=64  : IQ (iq_full = 130,662, rob_full = 222)
+   |  IQ 加到 128 (iq_full -> 31,400)
+   v
+IQ=128 : ROB (rob_full = 67,715)  [且 IQ = 31,400 尚有余波]
+\end{verbatim}
+  \item \textbf{下一步扩容判断与预测（衔接任务 7）：}当 \texttt{iq=128} 使 \texttt{rob\_full\_events} 跳升至 $67\,715$ 后，下一步应当优先增大 \textbf{ROB（及配套的物理整数寄存器堆）}，同时可继续放宽 IQ/LQ/SQ 余量（如 \texttt{--rob 384 --iq 128 --lq 128 --sq 64 --int-regs 512}）。预测增大后 \texttt{rob\_full\_events} 会重新归近于 0，但总体加速已趋于强饱和（仅能再抢出个位数百分比的提升），瓶颈将再度回到剩下的中等规模队列阻塞（如 128 项 IQ 的 $3\text{--}6$ 万次峰值挤占）以及程序自身的数据依赖、L1D 容量与标量指令条数上限。
+\end{enumerate}
+
+\subsection{任务 3：分支预测器与数据分布对比}
+
+\subsubsection{任务 3a：先在 \texttt{qnn} 上比较 6 种分支预测器（\texttt{lab4\_bp\_qnn}）}
+首先测试 \texttt{qnn}（\texttt{8 2799}）下 6 种分支预测器的表现，见表~\ref{tab:t3a_data} 与图~\ref{fig:fig3}(a)。
+
+\begin{table}[H]\centering\footnotesize\setlength{\tabcolsep}{4.5pt}
+\caption{任务 3a：\texttt{qnn} 上 6 种分支预测器性能对比（\texttt{lab4\_bp\_qnn.csv}）}\label{tab:t3a_data}
+\begin{tabular}{lrrrrrrr}\toprule
+\texttt{bp} & \texttt{cycles} & \texttt{ipc} & \texttt{bp\_committed} & \texttt{bp\_mis} & \texttt{bp\_miss\_rate} & \texttt{bp\_mpki} & \texttt{sq\_ratio} \\\midrule
+\texttt{local} & 1,101,161 & 5.268 & 824,921 & 1,394 & 0.169\% & 0.240 & 0.0076 \\
+\texttt{bimode} & 1,103,744 & 5.256 & 824,921 & 1,659 & 0.201\% & 0.286 & 0.0083 \\
+\texttt{tournament} & 1,102,090 & 5.263 & 824,921 & 1,451 & 0.176\% & 0.250 & 0.0081 \\
+\texttt{tage} & 1,099,734 & 5.275 & 824,921 & 1,343 & 0.163\% & 0.232 & 0.0071 \\
+\texttt{ltage} & 1,099,022 & 5.278 & 824,921 & 1,283 & 0.156\% & 0.221 & 0.0069 \\
+\texttt{tage\_sc\_l} & 1,092,529 & 5.309 & 824,921 & 276 & 0.033\% & 0.048 & 0.0029 \\\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{结果分析：}从最简单的 \texttt{local} 换到 \texttt{ltage}，执行周期从 $1\,101\,161$ 变为 $1\,099\,022$，变化幅度仅 \textbf{-0.194\%}；在指导书指定的 \texttt{local}--\texttt{ltage} 五者中，最差（\texttt{bimode}，$1\,103\,744$）与最好（\texttt{ltage}，$1\,099\,022$）仅差 \textbf{0.430\%}；即便进一步叠加上 64 KB 业界强度的 \texttt{tage\_sc\_l}（$1\,092\,529$），较 \texttt{local} 也仅降 \textbf{0.784\%}（全表 6 者极差 $1.027\%$），而 \texttt{local} 与 \texttt{tournament}（差 $0.084\%$）、\texttt{tage} 与 \texttt{ltage}（差 $0.065\%$）均小于 $0.1\%$ 噪声门限，属于\textbf{无明显差别}。
+原因在于：\texttt{qnn} 的核心由固定长计数循环构成（\texttt{dot\_i8} 内循环每次固定 784 或 128 次、外层 \texttt{HID\_DIM=128}、\texttt{OUT\_DIM=10}、\texttt{samples=8}），绝大多数分支为几乎恒定向回跳转的循环回边（\texttt{bp\_miss\_rate} 在 \texttt{local} 下已低至 $0.169\%$，82.49 万条分支仅错 $1\,394$ 次，\texttt{bp\_mpki=0.240}），分支预测本就接近天花板，性能瓶颈在 98 KiB 权重引发的 L1D 失效而非分支预测。这验证了“不可脱离工作负载前提直接宣称强预测器对一切程序至关重要”。
+
+\subsubsection{任务 3b：在 \texttt{branchy} 三种数据分布上测试 5 种分支预测器（\texttt{lab4\_branchy0..2}）}
+表~\ref{tab:t3b_data} 与图~\ref{fig:fig3}(b)--(c) 展示固定机械码下三种数据分布的表现。
+
+\begin{table}[H]\centering\footnotesize\setlength{\tabcolsep}{4pt}
+\caption{任务 3b：\texttt{branchy}（\texttt{n=4096, iters=50, seed=2799}）三种数据分布下的预测器对比}\label{tab:t3b_data}
+\begin{tabular}{clrrrrrrr}\toprule
+\texttt{mode} & \texttt{bp} & \texttt{insts} & \texttt{cycles} & \texttt{ipc} & \texttt{bp\_committed} & \texttt{bp\_mis} & \texttt{miss\_rate} & \texttt{l1d\_mpki} \\\midrule
+ & \texttt{local} & 1,538,824 & 1,923,223 & 0.800 & 409,701 & 102,054 & 24.909\% & 0.000 \\
+0 & \texttt{bimode} & 1,538,824 & 1,927,691 & 0.798 & 409,701 & 102,213 & 24.948\% & 0.000 \\
+(随机) & \texttt{tournament} & 1,538,824 & 1,270,940 & 1.211 & 409,701 & 59,643 & 14.558\% & 0.000 \\
+ & \texttt{tage} & 1,538,824 & 865,200 & 1.779 & 409,701 & 35,577 & 8.684\% & 0.000 \\
+ & \texttt{tage\_sc\_l} & 1,538,824 & 314,359 & 4.895 & 409,701 & 3,446 & 0.841\% & 0.000 \\\midrule
+ & \texttt{local} & 1,538,824 & 231,765 & 6.640 & 409,701 & 355 & 0.087\% & 0.000 \\
+1 & \texttt{bimode} & 1,538,824 & 228,128 & 6.745 & 409,701 & 141 & 0.034\% & 0.000 \\
+(已排序) & \texttt{tournament} & 1,538,824 & 228,189 & 6.744 & 409,701 & 162 & 0.040\% & 0.000 \\
+ & \texttt{tage} & 1,538,824 & 227,852 & 6.754 & 409,701 & 115 & 0.028\% & 0.000 \\
+ & \texttt{tage\_sc\_l} & 1,538,824 & 227,835 & 6.754 & 409,701 & 115 & 0.028\% & 0.000 \\\midrule
+ & \texttt{local} & 1,521,624 & 2,955,359 & 0.515 & 409,701 & 175,556 & 42.850\% & 0.000 \\
+2 & \texttt{bimode} & 1,521,624 & 235,301 & 6.467 & 409,701 & 91 & 0.022\% & 0.000 \\
+(周期 7) & \texttt{tournament} & 1,521,624 & 235,072 & 6.473 & 409,701 & 69 & 0.017\% & 0.000 \\
+ & \texttt{tage} & 1,521,624 & 235,096 & 6.472 & 409,701 & 72 & 0.018\% & 0.000 \\
+ & \texttt{tage\_sc\_l} & 1,521,624 & 235,000 & 6.475 & 409,701 & 64 & 0.016\% & 0.000 \\\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]\centering
+\includegraphics[width=0.98\textwidth]{fig3_bp_qnn_vs_branchy.png}
+\caption{任务 3a 与 3b 对比：(a) \texttt{qnn} 上 6 种预测器性能近乎持平；(b) \texttt{branchy} 三种模式下周期数对比（\texttt{mode 2} 下 \texttt{local} 高达 $12.57\times$）；(c) \texttt{branchy} 总误预测率（\%）。}\label{fig:fig3}
+\end{figure}
+
+\begin{enumerate}
+  \item \textbf{对照有效性核查：}\texttt{mode 0} 与 \texttt{mode 1} 的总指令数 \texttt{insts} 严格相等（$1\,538\,824$ 条）；\texttt{mode 2} 为 $1\,521\,624$ 条，比前两者少 $17\,200$ 条（相差 \textbf{1.12\%}），因为仅在 \texttt{if (a[i] >= 128)} 成立时执行 \texttt{taken++}，而 \texttt{mode 2} 成立率为 $3/7 \approx 42.9\%$、\texttt{mode 0/1} 约为 $50\%$；全部 15 次运行的 \texttt{l1d\_mpki} 严格为 \textbf{0.000}（16 KiB 数组全驻留 32 KiB L1D），且全部配置 \texttt{bp\_committed} 完全一致（均精确为 \textbf{409,701} 条）。在控制住指令与访存差异后，最高达 $12.58\times$ 的性能悬殊可严格归因于分支预测器本身。
+  \item \textbf{（必答）\texttt{mode 0} 分支构成拆解与总误预测率推算：}
+    在 \texttt{mode 0} 下，\texttt{local} 的总误预测率实测为 \textbf{24.909\%}（$102\,054 / 409\,701$）。对照 \texttt{bench/bin/riscv/branchy} 反汇编可见，ROI 内精确提交的 $409\,701$ 条分支由三部分组成：
+    \begin{itemize}
+      \item \textbf{内层数据相关分支 \texttt{if (a[i] >= 128)}}（反汇编 \texttt{10696: bltu}）：共执行 $n \times \text{iters} = 4096 \times 50 =$ \textbf{204,800 条}，占全部提交分支的 $49.988\%$。在均匀随机数据下其自身误预测率约 $50\%$（贡献约 $102\,400$ 次误预测）。
+      \item \textbf{内层 \texttt{for} 循环回边/退出分支}（GCC 为 \texttt{if/else} 双支路分别生成两条末判分支，每次内迭代恰执行其中 1 条）：共 \textbf{204,800 条}；除每轮第 4096 次退出翻面外几乎全对，误预测率仅约 $0.05\%$（约百余次）。
+      \item \textbf{外层 \texttt{it} 循环及入口判断}：共 $50 + 50 + 1 = 101$ 条（合并前两项恰 $204\,800 + 204\,800 + 101 = 409\,701$ 条）。
+    \end{itemize}
+    因此总误预测率理论推算为 $\frac{204\,800 \times 50\% + O(100)}{409\,701} \approx \mathbf{25.0\%}$，与实测 $24.909\%$ 高度吻合。同时可见超长历史预测器 \texttt{tage}（$8.684\%$）与 \texttt{tage\_sc\_l}（$0.841\%$）在 \texttt{mode 0} 之所以能远低于 $25\%$，是因为相同的 4096 元伪随机数组外层被重复遍历了 $\text{iters}=50$ 遍，长历史表与统计校正器跨轮记住了数组长段特征。
+  \item \textbf{\texttt{mode 2}（周期 7）下的悬殊差距与历史预测机制：}在 \texttt{mode 2} 下，\texttt{local} 耗时 $2\,955\,359$ 周期，分别是 \texttt{bimode}（$235\,301$）的 \textbf{12.560 倍}、\texttt{tournament}（$235\,072$）的 \textbf{12.572 倍}、\texttt{tage}（$235\,096$）的 \textbf{12.571 倍} 以及 \texttt{tage\_sc\_l}（$235\,000$）的 \textbf{12.576 倍}。而带历史信息的 \texttt{bimode/tournament/tage/tage\_sc\_l} 将总误预测率压缩至 \textbf{0.022\%、0.017\%、0.018\%、0.016\%}。原因是周期 7 序列 \texttt{T T T N N N N} 内含全局时序依赖——只要历史寄存器包含过去至少 7 次跳转结果 $(h_{t-7},\dots,h_{t-1})$（或通过 GHR 把同一条分支的 7 个相位映射到不同表项），每个窗口在周期 7 内都唯一对应下一次结果；而 \texttt{local} 仅靠指令 PC 索引单一计数器，把全部 7 个相位混叠进同一个 2-bit 状态，根本无法表达周期超过 1 的序列规律。
+  \item \textbf{\texttt{mode 1}（已排序）与软件/编译优化启示：}已排序下 5 种预测器误预测率全部压在 $0.028\%$--$0.087\%$，周期均收拢在 $227\,835$--$231\,765$，说明\textbf{单调分片、每轮仅翻转一次的极高时间局部分支规律对预测器硬件复杂度完全不敏感}。对比 \texttt{mode 0} 与 \texttt{mode 1}：哪怕采用完全相同的 \texttt{local} 预测器，把数据先排成局部有序后周期由 $1\,923\,223$ 锐降至 $231\,765$（\textbf{8.30 倍加速}）。在软件与编译工程中，若热点分支取决于无序数据，可通过预处理分桶/排序提高可预测性，或通过条件传送（\texttt{cmov} / \texttt{csel} / 无分支掩码）将控制依赖转化为数据依赖，彻底消灭分支误预测惩罚。
+\end{enumerate}
+
+\subsection{任务 4：两位计数器手算推演、实测异常与源码定位（核心环节）}
+
+\subsubsection{§1.6 两位饱和计数器手推表与任务 4a 理论计算（查看实测前完成）}
+设分支实际序列以周期 7（\texttt{T T T N N N N}）循环重复、初始状态 0（强不跳 SN），状态值 $0,1$ 预测 N、$2,3$ 预测 T，饱和范围 $[0,3]$。手工逐行推演见表~\ref{tab:t4_hand}。
+
+\begin{table}[H]\centering\small
+\caption{§1.6 两位饱和计数器状态转移手推表（初始状态 0，周期 7 序列 \texttt{T T T N N N N}）}\label{tab:t4_hand}
+\begin{tabular}{cccccc}\toprule
+第几次执行 & 预测前计数器值 & 预测方向 & 实际结果 & 预测对/错 & 更新后计数器值 \\\midrule
+1 & 0 (SN) & N & T & 错 & 1 (WN) \\
+2 & 1 (WN) & N & T & 错 & 2 (WT) \\
+3 & 2 (WT) & T & T & 对 & 3 (ST) \\
+4 & 3 (ST) & T & N & 错 & 2 (WT) \\
+5 & 2 (WT) & T & N & 错 & 1 (WN) \\
+6 & 1 (WN) & N & N & 对 & 0 (SN) \\
+7 & 0 (SN) & N & N & 对 & 0 (SN) \\\bottomrule
+\end{tabular}
+\end{table}
+
+第 7 次更新后计数器恰好回到 0（SN），进入稳态周期。据此计算任务 4a 三项理论值（同时记录隐含前提：“\textbf{第 $k$ 次分支执行后的计数器更新，在第 $k+1$ 次对该分支做预测之前已经生效。}”）：
+\begin{enumerate}
+  \item 在 \texttt{mode 2} 稳态下，内层 \texttt{if} 分支每 7 次执行预测错 \textbf{4 次}（第 1、2、4、5 次），该分支自身理论误预测率 = $\frac{4}{7} \approx \mathbf{57.143\%}$。
+  \item \texttt{branchy}（$n=4096, \text{iters}=50$）ROI 共提交 \textbf{409,701 条} 分支，其中内层 \texttt{if} 分支占 \textbf{204,800 条}（占比 $49.988\%$）。
+  \item 折算到 ROI 全部提交分支后，总误预测率 \texttt{bp\_miss\_rate} 的理论值应为：
+  \[
+    \frac{204\,800 \times \frac{4}{7}}{409\,701} = \frac{117\,028.57}{409\,701} \approx \mathbf{28.564\%} \text{（约 } 2/7 = 28.57\%\text{）}
+  \]
+\end{enumerate}
+
+\subsubsection{任务 4b 与 4c：实测对比、分数倒推与可检验假设}
+核对表~\ref{tab:t3b_data} 中 \texttt{lab4\_branchy2.csv} 的 \texttt{local} 实测值：\texttt{bp\_miss\_rate = 42.850\%}（$175\,556 / 409\,701$），竟是 4a 理论值（$28.564\%$）的 \textbf{1.500 倍}！按指导书步骤复核 §1.6 手推表无误后，用 $\texttt{bp\_mispredicts} \div (n \times \text{iters}) = 175\,556 \div 204\,800 = 85.721\%$ 反算，其比值乘以 7 恰为 $6.0004 \approx$ \textbf{6/7}！分母依然严格为 7 而仅分子由 4 变成 6，证明周期 7 模型无误，差异必定源于乱序流水线中两位饱和计数器的实际更新时刻滞后于前端查表时刻。据此在实验前写出如下可检验假设：
+\begin{itemize}
+  \item \textbf{假设：}在 8 发射乱序流水线中，两位饱和计数器推迟到后端提交/执行后才写回预测表，同一内层循环的连续多个分支实例同时处于在飞状态，导致第 $k+d$ 次取指查表读到的是过期 $d$ 拍之前的旧计数器值。
+  \item \textbf{可测量的预言：}如果假设成立，那么当改变\textbf{流水线发射宽度 \texttt{width}}（压缩或扩大同时在飞的同分支实例数）时，\texttt{mode 2} 下的\textbf{内层 \texttt{if} 实测误预测率分子 $k$ 应当随宽度减小而向理论值 4 阶梯回落（并在 \texttt{width=1} 近似等于 $4/7$）}；同时无规律可学习的随机对照组 \texttt{mode 0} 误预测率不应随宽度系统性下降。
+  \item \textbf{否定条件：}如果观测到 \texttt{mode 2} 在 \texttt{width=1..8} 下 \texttt{bp\_miss\_rate} 始终锁死在 $6/7$（不回归 $4/7$），或对照组 \texttt{mode 0} 也同步从 $4/7$ 升至 $6/7$，则该假设被否定。
+\end{itemize}
+
+\subsubsection{任务 4d：改变发射宽度验证假设与对照组分析（\texttt{lab4\_lag} vs \texttt{lab4\_lag0}）}
+固定 \texttt{--bp local}，在周期 7（\texttt{lab4\_lag}）与随机对照（\texttt{lab4\_lag0}）上扫描 \texttt{width=1,2,3,4,6,8}，实测汇总见表~\ref{tab:t4d_data} 与图~\ref{fig:fig4}(a)--(b)。
+
+\begin{table}[H]\centering\scriptsize\setlength{\tabcolsep}{3.2pt}
+\caption{任务 4d：发射宽度对比实验组（\texttt{mode 2}）与随机对照组（\texttt{mode 0}，\texttt{--bp local}）}\label{tab:t4d_data}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{r|rrrrrr|rrrr}\toprule
+& \multicolumn{6}{c|}{实验组：\texttt{mode 2}（周期 7，\texttt{lab4\_lag.csv}）} & \multicolumn{4}{c}{必做对照组：\texttt{mode 0}（随机，\texttt{lab4\_lag0.csv}）} \\
+\texttt{width} & \texttt{cycles} & \texttt{bp\_mis} & \texttt{miss\_rate} & \texttt{内层 $k/7$} & \texttt{squashed} & \texttt{sq\_ratio} & \texttt{cycles} & \texttt{bp\_mis} & \texttt{miss\_rate} & \texttt{sq\_ratio} \\\midrule
+1 & 3,687,001 & 117,058 & 28.572\% & \textbf{4/7} (57.16\%) & 789,711 & 0.519 & 3,430,664 & 103,453 & 25.251\% & 0.446 \\
+2 & \textbf{2,750,923} & 146,307 & 35.711\% & \textbf{5/7} (71.44\%) & 1,228,965 & 0.808 & 2,351,559 & 102,306 & 24.971\% & 0.672 \\
+3 & 3,014,097 & 175,556 & 42.850\% & \textbf{6/7} (85.72\%) & 2,281,939 & 1.500 & 2,116,817 & 102,907 & 25.118\% & 0.997 \\
+4 & 3,101,695 & 175,556 & 42.850\% & \textbf{6/7} (85.72\%) & 3,568,965 & 2.345 & 2,054,443 & 102,055 & 24.910\% & 1.453 \\
+6 & 3,013,730 & 175,556 & 42.850\% & \textbf{6/7} (85.72\%) & 5,148,076 & 3.383 & 1,921,304 & 102,307 & 24.971\% & 2.030 \\
+8 & 2,955,359 & 175,556 & 42.850\% & \textbf{6/7} (85.72\%) & 6,758,162 & 4.441 & 1,923,223 & 102,054 & 24.909\% & 2.867 \\\bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{figure}[H]\centering
+\includegraphics[width=0.98\textwidth]{fig4_task4_lag_and_wxbp.png}
+\caption{任务 4d 与任务 5：(a) \texttt{mode 2} 实测内层误预测率呈现精准的 $4/7 \to 5/7 \to 6/7$ 阶梯跃迁，而 \texttt{mode 0} 对照组稳定在 $25\%$；(b) \texttt{mode 2} 在 \texttt{width 2 -> 4} 加宽反而变慢的倒挂曲线；(c) 任务 5 不同宽度下 \texttt{local} 与 \texttt{tage} 的冲刷代价与加速比。}\label{fig:fig4}
+\end{figure}
+
+\begin{enumerate}
+  \item \textbf{实验组 \texttt{k/7} 折算及与 4a 吻合度：}如表~\ref{tab:t4d_data}：\texttt{width=1} 时分子 $k = 4$（$57.157\%$），与 4a 手推值 $4/7 = 57.143\%$ \textbf{完全一致}；\texttt{width=2} 时由于有 1 次滞后，内层误预测率准确升为 $k = 5$（$5/7 = 71.439\%$）；\texttt{width >= 3} 时在飞实例数进一步拉大延迟，饱和在 $k = 6$（$6/7 = 85.721\%$）。（从理论状态机直观理解：若更新滞后使预测总是读到稳态前 1--2 步的旧计数器值，原本能靠前序翻转修正的预测连续多踩错一拍，精确从 7 错 4 滑向 7 错 5 乃至 7 错 6。）
+  \item \textbf{（必答）随机数据对照组（\texttt{mode 0}）三句论证：}
+    (i) 在对照组（\texttt{mode 0}）的六个宽度下，\texttt{bp\_miss\_rate} 最高为 $25.251\%$（\texttt{width=1}）、最低为 $24.909\%$（\texttt{width=8}），极差仅为 \textbf{0.3415 个百分点}，且随宽度在 $24.91\%$--$25.25\%$ 间呈非单调微小波动（如 $2 \to 3$ 升、$3 \to 4$ 降、$4 \to 6$ 降）；
+    (ii) 这一平直随机对照结果直接排除了“窄发射处理器本身的预测逻辑或取指查表机制天然更准”的替代解释；
+    (iii) 结合实验组（\texttt{mode 2}）中唯一从 $28.57\%$ 单调阶梯恶化到 $42.85\%$ 的变化，证明发射宽度改变的是预测器\textbf{更新（学习）反馈通路的滞后长度}，而非前端预测通路的判断精度本身。
+  \item \textbf{（必答）为何 \texttt{width 2 -> 4} 加宽反而变慢（定量分析）：}从 \texttt{width=2} 加宽到 \texttt{width=4}，虽然处理器理论执行与提交吞吐潜力翻倍，但在 \texttt{mode 2} 下总周期却反而由 $2\,750\,923$ 逆势暴涨至 $3\,101\,695$（变慢了 \textbf{350,772 个周期，恶化 +12.75\%}）。定量上看，这由双重负收益叠加造成：第一，更宽流水线将滞后推升，使 \texttt{bp\_miss\_rate} 从 $35.71\%$（$146\,307$ 次错）跃升至 $42.85\%$（$175\,556$ 次错），多出了 $29\,249$ 次流水线冲刷；第二，更致命的是宽度翻倍放大了单次错误途径取入量——\texttt{squashed\_insts} 从 $1\,228\,965$ 条（平均每次误预测作废 $8.40$ 条）暴涨 $2.90\times$ 至 $3\,568\,965$ 条（每次误预测作废 $20.33$ 条），净增加的 $2\,340\,000$ 条无效指令挤占全部前后端通道，彻底吞没了加宽带来的并发行益。\textbf{六个宽度中运行最快的一档是 \texttt{width = 2}}（$2\,750\,923$ 周期），甚至明显快于 \texttt{width = 8}（$2\,955\,359$ 周期）。
+  \item \textbf{\texttt{width=8} 时的 \texttt{squash\_ratio}：}实测值为 \textbf{4.441}（$6\,758\,162 / 1\,521\,624$），即此时平均每提交 1 条有效指令，就有约 \textbf{4.44 条}错误路径上的投机指令被冲刷作废，流水线绝大部分能量浪费在错误猜想上。
+\end{enumerate}
+
+\subsubsection{任务 4e：查阅 gem5 源码定位滞后更新机制}
+依次抽取 \texttt{gem5/src/cpu/pred/2bit\_local.cc} 中的 \texttt{LocalBP::update()}、\texttt{o3/fetch.cc} 中处理提交与冲刷信号的代码，以及 \texttt{bpred\_unit.cc} 的分发实现，逐行嵌录如下：
+
+\begin{lstlisting}[caption={gem5/src/cpu/pred/2bit\_local.cc（第 109--134 行）：\texttt{LocalBP::update()} 实现}]
+void
+LocalBP::update(ThreadID tid, Addr branch_addr, bool taken, void *&bp_history,
+                bool squashed, const StaticInstPtr & inst, Addr target)
+{
+    assert(bp_history == NULL);
+    unsigned local_predictor_idx;
+
+    // No state to restore, and we do not update on the wrong
+    // path.
+    if (squashed) {
+        return;
+    }
+
+    // Update the local predictor.
+    local_predictor_idx = getLocalIndex(branch_addr);
+    ...
+    if (taken) {
+        DPRINTF(Fetch, "Branch updated as taken.\n");
+        localCtrs[local_predictor_idx]++;
+    } else {
+        DPRINTF(Fetch, "Branch updated as not taken.\n");
+        localCtrs[local_predictor_idx]--;
+    }
+}
+\end{lstlisting}
+
+\begin{lstlisting}[caption={gem5/src/cpu/o3/fetch.cc（第 928--956 行）：\texttt{fromCommit} 信号对 \texttt{branchPred} 的调用}]
+    // Check squash signals from commit.
+    if (fromCommit->commitInfo[tid].squash) {
+        ...
+        if (fromCommit->commitInfo[tid].mispredictInst &&
+            fromCommit->commitInfo[tid].mispredictInst->isControl()) {
+            branchPred->squash(fromCommit->commitInfo[tid].doneSeqNum,
+                    *fromCommit->commitInfo[tid].pc,
+                    fromCommit->commitInfo[tid].branchTaken, tid);
+        } else {
+            branchPred->squash(fromCommit->commitInfo[tid].doneSeqNum,
+                              tid);
+        }
+        return true;
+    } else if (fromCommit->commitInfo[tid].doneSeqNum) {
+        // Update the branch predictor if it wasn't a squashed instruction
+        // that was broadcasted.
+        branchPred->update(fromCommit->commitInfo[tid].doneSeqNum, tid);
+    }
+\end{lstlisting}
+
+\begin{lstlisting}[caption={gem5/src/cpu/pred/bpred\_unit.cc（第 341--388 与 515--530 行）：在 commit 与 squash 处调用子预测器 \texttt{update()} 时的关键参数差异}]
+void BPredUnit::update(const InstSeqNum &done_sn, ThreadID tid) {
+    while (!predHist[tid].empty() &&
+            predHist[tid].back()->seqNum <= done_sn) {
+        commitBranch(tid, *predHist[tid].rbegin());
+        delete predHist[tid].back();
+        predHist[tid].pop_back();
+    }
+}
+void BPredUnit::commitBranch(ThreadID tid, PredictorHistory* &hist) {
+    ...
+    // Update the branch predictor with the correct results.
+    update(tid, hist->pc, hist->actuallyTaken, hist->bpHistory,
+           false, hist->inst, hist->target->instAddr()); // squashed=false!
+}
+/* 而在 BPredUnit::squash(..., corr_target, actually_taken, ...) 内部： */
+    // The counter tables will be updated when the branch actually commits.
+    hist->mispredict = true;
+    hist->actuallyTaken = actually_taken;
+    update(tid, hist->pc, actually_taken, hist->bpHistory,
+           true, hist->inst, corr_target.instAddr()); // squashed=true!
+\end{lstlisting}
+
+\begin{enumerate}
+  \item \textbf{\texttt{squashed == true} 的调用时机：}如 \texttt{fetch.cc} 第 943 行与 \texttt{bpred\_unit.cc} 第 529--530 行所示，当后端执行/提交阶段（或早期译码级）检测到分支预测错误并向前端发送 \texttt{squash} 信号时，\texttt{BPredUnit::squash()} 先冲刷该分支之后的投机历史条目，随后对该错误分支本身调用 \texttt{LocalBP::update(..., squashed=true, ...)}（第 529 行）。此时 \texttt{LocalBP} 命中的 \texttt{if (squashed) return;} 直接退出，\textbf{故意不在误预测冲刷瞬间修改计数器}（源码注释清晰写明：\emph{“The counter tables will be updated when the branch actually commits.”}），避免可能本身处于更早误预测路径上的分支污染全局计数器表。
+  \item \textbf{计数器最终更新的准确时刻：}仅有在非冲刷周期收到来自 Commit 级的已提交序列号 \texttt{fromCommit->commitInfo[tid].doneSeqNum} 时（\texttt{fetch.cc} 第 955 行），才会触发 \texttt{BPredUnit::update(doneSeqNum, tid)} $\to$ \texttt{commitBranch()} $\to$ \texttt{LocalBP::update(..., squashed=false, ...)}，此时 \texttt{localCtrs[idx]} 才真正自增/自减。此外，即使预测正确没有发生 \texttt{squash}，更新也必须等该条分支走完全部 O3 流水级并在 ROB 头部按序 \texttt{commit} 后才通过 \texttt{fromCommit} 传回 \texttt{fetch} 级！
+  \item \textbf{基于源码证据的总结句：}
+  “课本对两位饱和计数器的分析隐含假设：\textbf{第 $k$ 次分支更新的计数器在第 $k+1$ 次对该分支取指预测前已经写回并生效}；在\textbf{高发射宽度、多级在飞且按序提交更新的乱序处理器（如 \texttt{RiscvO3CPU}）}上该假设不成立，因为\textbf{\texttt{BPredUnit::squash()} 调用 \texttt{LocalBP::update()} 时传入 \texttt{squashed=true} 直接跳过修改，计数器必须等到指令走完执行并经过 Commit 级后才由 \texttt{fetch.cc} 中的 \texttt{branchPred->update(doneSeqNum)} 以 \texttt{squashed=false} 延迟写回，使连续迭代的循环分支在前端取指时读到过期计数器值}；其结果是在周期 7 模式下实测内层误预测率由 \textbf{4/7 (57.14\%)} 变为 \textbf{6/7 (85.72\%)}（总误预测率由 \textbf{28.56\%} 变为 \textbf{42.85\%}）。”
+\end{enumerate}
+
+\subsection{任务 5：发射宽度与分支预测器的协同影响（\texttt{lab4\_wxbp}）}
+在随机模式 \texttt{branchy mode 0} 下对 \texttt{width=1,2,4,8} 与 \texttt{bp=local,tage} 进行交叉扫描，见表~\ref{tab:t5_data} 与图~\ref{fig:fig4}(c)。
+
+\begin{table}[H]\centering\footnotesize\setlength{\tabcolsep}{4pt}
+\caption{任务 5：发射宽度与分支预测器在 \texttt{branchy mode 0} 下的协同扫描结果（\texttt{lab4\_wxbp.csv}）}\label{tab:t5_data}
+\begin{tabular}{rr|rrrrrrr}\toprule
+\texttt{bp} & \texttt{width} & \texttt{cycles} & \texttt{ipc} & \texttt{bp\_mis} & \texttt{miss\_rate} & \texttt{squashed} & \texttt{sq\_ratio} & \texttt{单次作废} \\\midrule
+\texttt{local} & 1 & 3,430,664 & 0.449 & 103,453 & 25.251\% & 687,045 & 0.446 & 6.64 \\
+\texttt{local} & 2 & 2,351,559 & 0.654 & 102,306 & 24.971\% & 1,034,306 & 0.672 & 10.11 \\
+\texttt{local} & 4 & 2,054,443 & 0.749 & 102,055 & 24.910\% & 2,236,456 & 1.453 & 21.91 \\
+\texttt{local} & 8 & 1,923,223 & 0.800 & 102,054 & 24.909\% & 4,412,512 & 2.867 & 43.24 \\\midrule
+\texttt{tage} & 1 & 2,225,991 & 0.691 & 34,322 & 8.377\% & 257,579 & 0.167 & 7.50 \\
+\texttt{tage} & 2 & 1,425,758 & 1.079 & 34,211 & 8.350\% & 466,844 & 0.303 & 13.65 \\
+\texttt{tage} & 4 & 1,008,283 & 1.526 & 34,709 & 8.472\% & 860,932 & 0.559 & 24.80 \\
+\texttt{tage} & 8 & 865,200 & 1.779 & 35,577 & 8.684\% & 1,748,487 & 1.136 & 49.15 \\\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{enumerate}
+  \item \textbf{两种预测器 1->8 加速比及差异原因：}宽度从 1 增至 8 时：\texttt{local} 加速比仅为 $3\,430\,664 / 1\,923\,223 =$ \textbf{1.784 倍}；而 \texttt{tage} 加速比达 $2\,225\,991 / 865\,200 =$ \textbf{2.573 倍}。因为 \texttt{local} 下每 4 条分支即有 1 次长串行冲刷惩罚，根据 Amdahl 定律，极高的串行冲刷重启周期占比严重限制了加宽并行区的收益上限；而 \texttt{tage} 把误预测次数压缩了约 $65\%$，让更大部分执行路径落入真正能被 8 宽利用的无气泡区间。
+  \item \textbf{（必答）本任务 \texttt{bp\_miss\_rate} 几乎不变 vs 任务 4d 显著变化的本质区别：}本任务（\texttt{mode 0}）下，\texttt{local} 误预测率始终稳定在 $\approx 25.0\%$（$24.91\%$--$25.25\%$）、\texttt{tage} 稳定在 $\approx 8.4\%$--$8.7\%$；而在任务 4d 实验组（\texttt{mode 2}）中，\texttt{local} 误预测率随宽度从 $28.57\%$ 恶化到 $42.85\%$。原因在于：\texttt{mode 2} 依赖近邻计数器即时更新才能跟上周期 7 节奏，更新延迟直接摧毁了相邻预测率；而 \texttt{mode 0} 的随机阵列无局部计数追踪可学，滞后 1 拍与滞后 5 拍下预测器仍等效于随机乱猜（且 \texttt{tage} 靠更长的全局历史识别 4096 周期复用，对局部更新 1--8 拍滞后不敏感）。在此误预测率不变前提下，随宽度显著暴涨的量是\textbf{单次误预测作废的指令条数}（\texttt{squashed\_insts / bp\_mispredicts}）：\texttt{local} 从 \textbf{6.64 条}（w=1）飙升至 \textbf{43.24 条}（w=8），\texttt{tage} 从 \textbf{7.50 条}飙升至 \textbf{49.15 条}——证明发散的并非错误率本身，而是单次误预测冲刷气泡内吞没的投机指令量（§1.5 公式：$\propto \text{流水线深度} \times \text{宽度}$）。
+  \item \textbf{宽度翻倍下 \texttt{squashed\_insts} 的经验增长规律与超宽核制约：}从 $w=2 \to 4 \to 8$，\texttt{squashed\_insts} 分别按：\texttt{local} 为 $1\,034\,306 \to 2\,236\,456$（\textbf{2.16倍}）$\to 4\,412\,512$（\textbf{1.97倍}）；\texttt{tage} 为 $466\,844 \to 860\,932$（\textbf{1.84倍}）$\to 1\,748\,487$（\textbf{2.03倍}），即\textbf{宽度每翻 1 倍，冲刷作废指令总量近似按 2 倍线性倍增}。这预示着向 16 发射甚至更宽演进时，哪怕每次分支误预测率保持不变，每次错误路径倾泻入流水线的废弃指令与动态功耗会继续线性翻倍，前端取指带宽和无效访存/发射能耗将被“垃圾路径”挤爆，若无极高精度预测器匹配，继续加宽反而收益递减。
+  \item \textbf{设计结论：}处理器核加宽到 8 发射时，\textbf{绝对有必要配套更强的分支预测器}。定量实证：\texttt{width=1} 时 \texttt{tage} 相对于 \texttt{local} 加速比为 $3\,430\,664 / 2\,225\,991 =$ \textbf{1.541 倍}；加宽到 \texttt{width=8} 后，由于高冲刷代价比重加大，\texttt{tage} 相对于 \texttt{local} 的加速比进一步放大至 $1\,923\,223 / 865\,200 =$ \textbf{2.223 倍}！
+\end{enumerate}
+
+\subsection{任务 6：分支目标缓冲（BTB）容量分析（\texttt{lab4\_btb}）}
+在 \texttt{qnn}（\texttt{8 2799}）上固定 \texttt{--bp tournament} 扫描 BTB 表项数，结果见表~\ref{tab:t6_data} 与图~\ref{fig:fig5}(a)。
+
+\begin{table}[H]\centering\small
+\caption{任务 6：\texttt{qnn} 上 BTB 容量扫描结果（\texttt{lab4\_btb.csv}）}\label{tab:t6_data}
+\begin{tabular}{rrrrrrr}\toprule
+\texttt{btb-entries} & \texttt{cycles} & \texttt{ipc} & \texttt{bp\_mispredicts} & \texttt{bp\_miss\_predictor} & \texttt{bp\_miss\_btb} & \texttt{btb\_hit\_rate} \\\midrule
+8 & 1,127,562 & 5.145 & 2,906 & 1,186 & 1,720 & 99.172\% \\
+32 & 1,101,949 & 5.264 & 1,460 & 1,437 & 23 & 99.678\% \\
+128 & 1,101,854 & 5.265 & 1,452 & 1,443 & 9 & 99.680\% \\
+512 & 1,101,854 & 5.265 & 1,452 & 1,443 & 9 & 99.680\% \\
+4096 & 1,102,090 & 5.263 & 1,451 & 1,443 & 8 & 99.681\% \\\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]\centering
+\includegraphics[width=0.98\textwidth]{fig5_btb_allin_timing.png}
+\caption{任务 6、任务 7 与思考题 1：(a) BTB 拐点 32 项及方向误预测独立性验证；(b) 任务 7 综合扩容 vs 基线；(c) 思考题 1 \texttt{timing} 阻塞核上 L1D 替换失效差异与总周期停滞。}\label{fig:fig5}
+\end{figure}
+
+\begin{enumerate}
+  \item \textbf{BTB 缺失占比：}当 \texttt{BTB = 8} 项时，\texttt{bp\_miss\_btb / bp\_mispredicts} = $1\,720 / 2\,906 =$ \textbf{59.19\%}（BTB 容量冲突成为主导误差源）；当 \texttt{BTB = 32} 项时，该占比暴跌至 $23 / 1\,460 =$ \textbf{1.58\%}（\texttt{btb\_hit\_rate} 升至 $99.678\%$）。
+  \item \textbf{32 -> 4096 收益、拐点与 §1.7 验证：}从 32 项扩大 128 倍到 4096 项，\texttt{bp\_miss\_btb} 仅减少 \textbf{15 次}（$23 \to 8$），总执行周期仅波动 $-141$ 拍（$1\,101\,949 \to 1\,102\,090$，变化仅 \textbf{0.013\%}，属于 $0.1\%$ 噪声地板内的无明显差别）。因此 BTB 容量的合理拐点为 \textbf{32 项}。与此同时，\texttt{bp\_miss\_predictor} 从 32 项的 $1\,437$ 到 128/512/4096 项始终死守在 \textbf{1,443 次}（反而在 8 项时因 BTB 冲突把部分原本能被方向预测错前截获的错误先记在了 \texttt{miss\_btb} 头上），直接印证 §1.7 结论：\textbf{增大 BTB 仅消除 BTB 缺失，无法改善方向预测器本身的误预测}。
+  \item \textbf{结合 \texttt{config.ini} 相联度与反汇编估算 ROI 活跃静态分支数：}查看 \texttt{p001\_btb-entries-32} 下的 \texttt{config.ini}：
+\begin{verbatim}
+[system.cpu.branchPred.btb]
+type=SimpleBTB
+associativity=1
+numEntries=32
+\end{verbatim}
+  \texttt{SimpleBTB} 为直接映射（1 路，无组相联缓冲容错）。32 项直接映射 BTB 即几乎清零冲突缺失，反推 \texttt{qnn} ROI 活跃的静态分支数应明显小于 32 条（考虑直接映射生日悖论防冲突，约在 10--16 条量级）。直接抽取 \texttt{riscv64-unknown-elf-objdump -d bench/bin/riscv/qnn} 的 ROI 核心机器码（\texttt{0x107a2..0x108b8} 内联的 \texttt{infer} + \texttt{requantize} 及函数 \texttt{dot\_i8}），精确清点得热路径活跃静态控制指令恰好为 \textbf{12 条}（\texttt{107e2 bne} 填 \texttt{xbuf}、\texttt{10808 jal dot\_i8}、\texttt{10a80 blez}、\texttt{10ad2 bne} 乘法累加内循环、\texttt{10ad6 ret}、\texttt{10822 bge} \texttt{requantize} 上界饱和、\texttt{10836 bne} 隐藏层循环、\texttt{10850 jal dot\_i8}、\texttt{10866 bne} 输出层循环、\texttt{1087e bge} 与 \texttt{1088c bne} \texttt{argmax} 共 11 条，外加 \texttt{108b8 bne} 样本循环合计 12 条），完美落入 32 项直接映射容忍区间，与拐点高度吻合。
+\end{enumerate}
+
+\subsection{任务 7：核内资源综合扩容与总结（\texttt{lab4\_allin}）}
+\textbf{动手前预测：}参考前面单维贡献——\texttt{LQ 32->64} 带来 $8.89\%$ IPC 提升（周期降 $8.16\%$）、\texttt{IQ 64->128} 再降 $3.65\%$、外加 \texttt{ROB 192->384}（解开 \texttt{IQ=128} 时的 6.7 万次 ROB 满阻塞）与 \texttt{tage\_sc\_l}（降 $\approx 0.8\%$）及物理寄存器扩充，预测综合扩容配置相对默认基线（\texttt{--cpu o3}）可获得约 \textbf{18\%--22\%} 的性能提升。
+
+\subsubsection{实测提升与残留瓶颈（\texttt{lab4\_allin.csv}）}
+实测全开核内配置（\texttt{--width 8 --rob 384 --iq 128 --lq 128 --sq 64 --int-regs 512 --bp tage\_sc\_l --l1d-size 32kB}）相比默认基线（$1\,102\,090$ 周期，$\text{IPC}=5.263$）：
+\begin{itemize}
+  \item \textbf{cycles = 908,290}，\textbf{IPC = 6.386}，实测加速比 \textbf{1.2134 倍}，IPC 提升 \textbf{+21.34\%}（周期缩减 $17.58\%$），与预期高度相符（并紧贴指导书约 $20.7\%$ 的参考上界）。
+  \item 此时 \texttt{lq\_full\_events = 0}，\texttt{rob\_full\_events = 124}，\texttt{sq\_full\_events = 230}，而 \textbf{\texttt{iq\_full\_events = 61,004}} 仍居四列之首（同时 \texttt{l1d\_mlp = 16.815}、\texttt{bp\_miss\_rate = 0.034\%}、\texttt{squash\_ratio = 0.0080}）。瓶颈已收拢在 \textbf{128 项 IQ 内等待高延迟缓存失效应答与 \texttt{dot\_i8()} 累加数据相关的拥塞指令}。
+\end{itemize}
+
+\subsubsection{实验四核心总结表与最终设计建议}
+\begin{table}[H]\centering\footnotesize
+\caption{任务 7 核心交付项：全实验结构参数、硬件开销与双负载收益总表}\label{tab:t7_summary}
+\begin{tabular}{p{2.3cm}p{3.5cm}p{3.0cm}p{3.0cm}p{3.1cm}}\toprule
+参数调整 & 硬件开销 & 在 \texttt{qnn} 上的性能变化 & 在 \texttt{branchy} 上的性能变化 & 分析结论 \\\midrule
+宽度 $1 \to 8$ & 全核流水线与旁路网络规模扩大 $8\times$ & $+429.2\%$ ($5.292\times$)，周期 $5.832\text{M} \to 1.102\text{M}$ & 随机下：\texttt{local} $+78.4\%$ ($1.784\times$)，\texttt{tage} $+157.3\%$ ($2.573\times$)；周期 7 下 \texttt{local} 冲刷暴涨、\texttt{w=2} 最快 & 仅靠加宽受限于队列容量、数据相关与误预测冲刷（须配强预测器）。 \\\midrule
+ROB $192 \to 384$ & ROB 表项数 $\times 2$ & 单独：0\%（同为 $1\,102\,090$，但解除 \texttt{IQ=128} 时 6.7 万次 ROB 阻塞必需） & （不必测） & 默认 192 已非首瓶颈，须与 LQ/IQ 联合扩容才显现价值。 \\\midrule
+LQ $32 \to 64$ & LQ 表项数 $\times 2$ & $+8.89\%$ IPC（周期 $-8.16\%$，$1.102\text{M} \to 1.012\text{M}$），\texttt{lq\_full} 归 0 & （不必测） & 消除长延迟 L1D 失效指令占满 LQ 导致的重命名停顿。 \\\midrule
+IQ $64 \to 128$ & IQ 表项数 $\times 2$，唤醒与选择逻辑约 $O(N^2)$ & 默认 \texttt{LQ=32} 下 $0\%$（被 LQ 掩盖）；放开 \texttt{LQ=64} 下 $+3.79\%$ IPC（周期 $-3.65\%$） & （不必测） & 多参数探索必须遵循先解前级主导瓶颈原则。 \\\midrule
+\texttt{local} $\to$ \texttt{tage\_sc\_l} & 约 64 KB 预测器存储 & $+0.79\%$ IPC（周期 $-0.78\%$），误差极小 & 随机下 \textbf{6.12$\times$}（$1.923\text{M}\to 0.314\text{M}$）；周期 7 下 \textbf{12.58$\times$}（$2.955\text{M}\to 0.235\text{M}$） & 分支预测器收益高度取决于工作负载分歧规律与密度。 \\\midrule
+综合扩容 & 以上全部叠加 & \textbf{+21.34\%} IPC（$1.213\times$，$1.102\text{M} \to 0.908\text{M}$） & （不必测） & 核内乱序窗与预测精度均已逼近收益饱和天花板。 \\\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{明确设计建议：}在 \texttt{qnn} 上综合扩大宽度、ROB/LQ/IQ、物理寄存器和最强预测器后，提升上限仅 $21.3\%$ 且已明显饱和，因为处理器的每拍退休上限再高也受限于标量 \texttt{dot\_i8()} 高达 580 万条的指令总量以及累加器串行依赖链与 32 KiB L1D 权重颠簸；因此\textbf{若要使 \texttt{qnn} 的执行速度再提升一倍以上，不应继续堆砌核内通用队列或预测器面积，而必须从指令集语义与软件算法层面入手，引入一条 SIMD / 向量点积自定义指令（如 8 路 \texttt{int8} 乘加 \texttt{dotp8} 并配合多独立累加器展开）直接成倍削减动态指令数并打断累加依赖链（即实验五方向）}。
+
+\section{思考题解答}
+
+\subsection*{思考题 1：验证实验三思考题第 6 题的预测（\texttt{timing} 阻塞核验证）}
+\addcontentsline{toc}{subsection}{思考题 1：验证实验三思考题第 6 题的预测}
+
+在实验三思考题第 6 题中，我曾给出两段预测：（1）切换至单发射顺序阻塞核 \texttt{timing} 后，任务 1 各替换策略按失效次数排列的优劣名次不变（\texttt{lfu} 最优、\texttt{mru} 次之、\texttt{random} 第三，\texttt{lru/bip} 垫底）；（2）由于没有了高 \texttt{l1d\_mlp} 的延迟隐藏，失效降低会转化出比 \texttt{o3} 核（$9.38\%$）\textbf{更大}的周期加速百分比。现运行 \texttt{lab4\_l3timing} 实测数据（表~\ref{tab:q1_data} 与图~\ref{fig:fig5}(c)）进行诚实检验：
+
+\begin{table}[H]\centering\small
+\caption{思考题 1：顺序阻塞核 \texttt{timing} 上 5 种 L1D 替换策略实测（\texttt{lab4\_l3timing.csv}）}\label{tab:q1_data}
+\begin{tabular}{lrrrrrr}\toprule
+\texttt{l1d-repl} & \texttt{cycles} & \texttt{ipc} & \texttt{l1d\_misses} & \texttt{l1d\_mshr\_misses} & \texttt{l1d\_mlp} & vs \texttt{lru} 周期差 \\\midrule
+\texttt{lfu} & 26,628,787 & 0.218 & 6,829 & 6,829 & 1.000 & -0.403\% \\
+\texttt{mru} & 26,642,863 & 0.218 & 7,611 & 7,611 & 1.000 & -0.351\% \\
+\texttt{random} & 26,663,167 & 0.218 & 8,739 & 8,739 & 1.000 & -0.275\% \\
+\texttt{lru} & 26,736,607 & 0.217 & 12,819 & 12,819 & 1.000 & baseline \\
+\texttt{bip} & 26,736,607 & 0.217 & 12,819 & 12,819 & 1.000 & 0.000\% \\\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{enumerate}
+  \item[(a)] \textbf{L1D 失效次数排名：}严格为 \texttt{lfu}（$6\,829$）$<$ \texttt{mru}（$7\,611$）$<$ \texttt{random}（$8\,739$）$<$ \texttt{lru = bip}（$12\,819$），\textbf{排名与实验三 \texttt{o3} 核完全一致}（第 1 段预测精准命中），且不再存在乱序并发次级失效合并，故 \texttt{l1d\_misses} 精确等于 \texttt{l1d\_mshr\_misses}。
+  \item[(b)] \textbf{周期数差异与前次误判的深刻复盘：}最差（\texttt{lru/bip}，$26\,736\,607$）与最好（\texttt{lfu}，$26\,628\,787$）之间仅相差 \textbf{0.403\%}（IPC 从 $0.217$ 升到 $0.218$，远低于 \texttt{o3} 上的 $9.38\%$，我的第 2 段预测在此被实证推翻！）。原因符合 Amdahl 定律：\texttt{timing} 是逐条串行、毫无指令级流水与重叠访存的顺序阻塞核，每次 L1D 命中、ALU 计算乃至分支都各自耗费数个周期，把总共 $580$ 万条指令拉长为约 \textbf{2,674 万个周期}的巨大串行基座（平均 CPI $\approx 4.6$）；L1D 缓存命中至 L2 仅有十余拍的惩罚差，因此 $5\,990$ 次失效减少只节省了约 $107\,820$ 拍，分摊到 $2\,674$ 万拍总时间里被严重稀释至仅仅 $0.40\%$！相比之下，\texttt{o3} 把非缺失执行与计算压缩到了极致（总时间仅 $114$ 万拍），才让访存缺失延迟成为相对显眼的主要份额（$-9.38\%$）。
+  \item[(c)] \textbf{\texttt{l1d\_mlp} 恒值原因与一句话规律总结：}\texttt{l1d\_mlp} 全部严格等于 \textbf{1.000}，因为 \texttt{TimingSimpleCPU} 为阻塞式单未决访存模型，发出一次访存并遇缺失时立即阻塞 CPU 直至数据返回，同一时刻最多只有 1 条失效访存停留在系统中，没有次级失效合并，故分子分母永远相等。\textbf{一句话总结：}“哪个替换策略减少了更多失效”主要由\textbf{缓存容量相对工作集的几何与访存地址访问序列特征}决定，而“更换替换策略能否带来显著性能提升”则由\textbf{该部分失效停顿延迟占当前处理器执行总时间（受基本 CPI 与并发重叠度影响）的比重}决定。
+\end{enumerate}
+
+\subsection*{思考题 2：瓶颈转移规律与 Amdahl 定律}
+\addcontentsline{toc}{subsection}{思考题 2：瓶颈转移规律与 Amdahl 定律}
+脱离具体数值而言，乱序超标量处理器的性能严格受限于\textbf{当前执行剖面中最先耗尽或最慢完成的关键路径瓶颈资源}（在资源约束型前后端队列、硬件带宽上限、访存延迟、分支冲刷惩罚与数据依赖关键路径之间动态切换）。这正是 \textbf{Amdahl 定律在微体系结构资源维度的直接体现}：每当对当前主导瓶颈 $i$ 扩容（$S_i$ 趋近无穷），其阻塞时间比重降零，加速比迅速触顶并把其余非扩容组件（$1 - f_i$）推升为新的主导瓶颈 $j$；只要程序固有的数据依赖链、指令总数与下级访存延迟构成的“不可并行的串行分母”还在，任何单一乃至全面核内队列表项扩容的收益最终必然饱和收敛。
+
+\subsection*{思考题 3：乱序核中另一条失效的分支预测教科书隐含假设与检验方案}
+\addcontentsline{toc}{subsection}{思考题 3：乱序核中另一条失效的分支预测教科书隐含假设与检验方案}
+\textbf{另一条隐含假设：}教科书介绍使用全局历史寄存器（GHR）的历史预测器（如 GShare、Tournament/TAGE）时，通常隐含假设\textbf{全局历史寄存器严格只按“实际最终执行序列上的真实分支路径”进行精确移位记录}。然而在乱序超标量核上，前端为保持零气泡连续取指，必须在取指级用预测方向\emph{投机性地修改 GHR}，并在误预测 \texttt{squash} 时恢复历史；若预测器包含无法完美精确回滚的全局状态（例如未保存完整路径快照的表项污染、或同一周期一个取指包内含多条分支共享旧 GHR 索引、或在发生多分支嵌套误预测恢复间期产生历史漂移），前端投机污染会削弱长历史捕捉能力。
+\textbf{检验实验方案（不运行）：}
+\begin{itemize}
+  \item \textbf{实验负载与预测器：}构造同一取指包内高密度相邻条件分支的小循环或带有中深度历史依赖的交叉分支微基准，选用对 GHR 极度敏感的 \texttt{--bp tage}（对照无 GHR 的 \texttt{local}）。
+  \item \textbf{实验自变量：}调节取指延迟/提交回滚窗口（如改变 \texttt{width = 1, 4, 8} 与提交深度 \texttt{--rob}），或对比同一循环体开启/关闭不同取指包多分支（穿插与不穿插 NOP 隔开分支进入同一 fetch 块）的条件。
+  \item \textbf{观测指标：}对比 \texttt{bp\_miss\_predictor}（方向误预测次数）、\texttt{bp\_miss\_rate\_lookups}（包含错误路径上的无效查表误率）与 \texttt{bp\_miss\_rate}（仅提交分支误率），观测错误路径投机历史压入与回滚开销是否造成历史误预测率与常规稳态偏离。
+\end{itemize}
+
+\subsection*{思考题 4：为何现代核依然普遍采用 6--8 发射甚至更宽}
+\addcontentsline{toc}{subsection}{思考题 4：为何现代核依然普遍采用 6--8 发射甚至更宽}
+任务 5（\texttt{branchy mode 0} 随机不可预测场景）测得的单次误预测冲刷代价随宽度线性放大至每错作废近 50 条指令，属于分支极度混乱且高密度的\textbf{最坏极端情形}；而现实芯片面对的绝大多数通用计算、矩阵核与长循环负载（如同任务 3a 的 \texttt{qnn} 实测所示），配合现代 TAGE-SC-L / 感知器级预测器后，\textbf{平均情况下的 \texttt{bp\_miss\_rate} 可压低到 $0.03\%$--$0.5\%$ 量级}（\texttt{qnn} 上 8 宽 \texttt{squash\_ratio} 仅 $0.0029$--$0.0081$）。在这种高命中率主导的常态区间内，加宽至 6--8 发射能够实打实换来 $4\times$--$5.3\times$ 的高 IPC 并大幅提高硬件级指令吞吐与延迟隐藏效率（任务 1 实证）；极少数最坏误预测路径上的几十条冲刷消耗相比平均收益微乎其微，因此设计上总是以“强预测器压住误预测频率”为前提去换取超宽流水线在平均情况下的巨大红利。
+
+\subsection*{思考题 5：构造使 \texttt{tage} 无法获得额外收益甚至略逊于 \texttt{local} 的 \texttt{mode 3}}
+\addcontentsline{toc}{subsection}{思考题 5：构造使 \texttt{tage} 无法获得额外收益甚至略逊于 \texttt{local} 的 \texttt{mode 3}}
+\textbf{\texttt{mode 3} 数组填充表达式（C 语言生成式）：}
+\begin{verbatim}
+// 生成高偏置、独立同分布的伯努利随机序列（P(Taken) = 85%，无前后时序关联）：
+a[i] = (rng_u32(&r) % 100 < 85) ? 200 : 50;
+// 注：为避免 branchy 外层 it=50 重复同一 4096 数组导致 TAGE 跨轮记住长段模式，
+// 配合单轮长数组（如 it=1, n=204800）或每轮重填随机序列时可获得纯粹的无记忆噪声流。
+\end{verbatim}
+\textbf{设计思路（数学与微架构机理）：}如果条件分支结果是一组\textbf{强偏置的独立同分布（i.i.d.）伯努利噪声}（例如恒有 $85\%$ 概率成立、$15\%$ 概率独立随机不成立，且前后项不存在周期、XOR 相关性或重复模板），则理论上最优的贝叶斯预测策略就是\textbf{忽略一切上下文历史、永远猜占优方向“跳”（误预测率理论下界正好是 $15\%$）}。对于简单的 \texttt{local} 2-bit 饱和计数器而言，$85\%$ 的高跳转率能稳定把它锁死在强跳状态（偶尔踩错 1 次 N 只会退到 2 仍预测 T，只有连撞 2 次稀有 N 才会误切，偏离极小）；相反，复杂度极高的 \texttt{tage} 会把大量几何历史表项切分成无数高维上下文分支状态，每个长历史表项仅由少量噪声样本训练，极易对最近几步恰好撞上的“假规律（例如偶然出现的 NN 样本）”产生\textbf{过拟合（overfitting）与表项别名冲突}，导致多表反向覆盖正确主预测，使 \texttt{bp\_miss\_rate} 无法低于 $15\%$ 甚至因为过拟合噪点略高于纯局部强偏置的 \texttt{local} 预测器。
+
+\subsection*{思考题 6：实验五预习预测（\texttt{dotp8} 自定义指令对任务 7 核心指标的影响）}
+\addcontentsline{toc}{subsection}{思考题 6：实验五预习预测}
+在实验五中以一条自定义内积指令 \texttt{dotp8}（单条完成 8 次 \texttt{int8} 乘加）替代 \texttt{dot\_i8()} 标量循环并采用任务 7 综合扩容配置（\texttt{ROB=384, IQ=128, LQ=128, width=8}）运行后，预测三个指标的演化方向及原因如下：
+\begin{itemize}
+  \item \textbf{\texttt{iq\_full\_events} $\longrightarrow$ 显著下降（但若不拆单累加器仍存残余等待）：}每 8 次计算由 $4\times 8$ 条微指令以上锐减为约 3--4 条核心指令（两条 64 位 \texttt{ld} + \texttt{dotp8} + 循环控制），进入 IQ 的总指令数暴降约 $6\text{--}8\times$；即使仍存在单累加器相关等待，总占满 128 项 IQ 的频率和绝对满载次数也将大幅滑落。
+  \item \textbf{\texttt{l1d\_mlp} $\longrightarrow$ 显著下降：}原本 64 B 缓存行内每 1 字节发射 1 条 \texttt{lb} 指令（1 次 MSHR 失效伴随高达 16--64 次次级 \texttt{l1d\_misses} 叠加，推高 \texttt{l1d\_mlp} 至 $16.8$）；改用 8 字节宽 \texttt{ld} 后，同一缓存行最多只产生约 $64/8 = 8$ 个宽访存并快速越过行界，即分母 \texttt{l1d\_mshr\_misses}（需取的 98 KiB 行数）基本不降，而分子 \texttt{l1d\_misses}（块内次级无效负载数）骤减约 $4\text{--}8\times$，使比值 \texttt{l1d\_mlp} 直线下跌。
+  \item \textbf{\texttt{squash\_ratio} $\longrightarrow$ 上升：}总误预测分支绝对次数几乎不变（主要是外层 \texttt{HID\_DIM=128}、\texttt{requantize} 和极少量的循环退出错判，甚至 \texttt{dot\_i8} 内循次数按 $1/8$ 变少使分支总数更低、冲刷更稀少或近似，而有效提交总指令分母 \texttt{insts} 从 580 万锐减数倍！由于在 \texttt{qnn} 中不可消去的非线性激活、\texttt{argmax} 数据依赖支路以及循环退出的误预测冲刷指令数缩水幅度远小于计算体内 \texttt{insts} 的 $7\times$ 减幅，分子不变/小减而分母暴缩，导致比值 \texttt{squash\_ratio = squashed\_insts / insts} 上升）。
+\end{itemize}
+
+\clearpage
+\appendix
+\section*{附录：实验四全流程自动化运行脚本（\texttt{run.sh}）}
+\addcontentsline{toc}{section}{附录：实验四全流程自动化运行脚本}
+\begin{lstlisting}[language=bash,caption={lab-4/run.sh 完整自动化实验脚本}]
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd "$(dirname "$0")"
+CSSYS_SETUP_FOR_BUILD=1 source ../setup.sh
+
+# Task 1: Dispatch/pipeline width sweep on qnn
+python3 framework/sweep.py --name lab4_width --bench qnn --bench-args "8 2799" \
+  --base "--cpu o3" --vary width=1,2,4,8 --jobs 4
+python3 framework/report.py results/lab4_width.csv cycles ipc \
+  rob_full_events iq_full_events lq_full_events sq_full_events \
+  l1d_mlp load_to_use squash_ratio > results/lab4_width_report.txt
+
+# Task 2a: ROB capacity sweep
+python3 framework/sweep.py --name lab4_rob --bench qnn --bench-args "8 2799" \
+  --base "--cpu o3" --vary rob=32,64,128,192,384 --jobs 5
+python3 framework/report.py results/lab4_rob.csv cycles ipc \
+  rob_full_events iq_full_events lq_full_events l1d_mlp load_to_use > results/lab4_rob_report.txt
+
+# Task 2b: LQ capacity sweep
+python3 framework/sweep.py --name lab4_lq --bench qnn --bench-args "8 2799" \
+  --base "--cpu o3" --vary lq=8,16,32,64,128 --jobs 5
+python3 framework/report.py results/lab4_lq.csv cycles ipc \
+  lq_full_events sq_full_events iq_full_events rob_full_events \
+  l1d_mlp load_to_use l1d_misses > results/lab4_lq_report.txt
+
+# Task 2c: IQ capacity sweep (with --lq 64 and mandatory control without --lq 64)
+python3 framework/sweep.py --name lab4_iq --bench qnn --bench-args "8 2799" \
+  --base "--cpu o3 --lq 64" --vary iq=16,32,64,128 --jobs 4
+python3 framework/report.py results/lab4_iq.csv cycles ipc \
+  iq_full_events rob_full_events lq_full_events l1d_mlp load_to_use > results/lab4_iq_report.txt
+
+python3 framework/sweep.py --name lab4_iq_nolq --bench qnn --bench-args "8 2799" \
+  --base "--cpu o3" --vary iq=16,32,64,128 --jobs 4
+python3 framework/report.py results/lab4_iq_nolq.csv cycles ipc \
+  iq_full_events rob_full_events lq_full_events l1d_mlp load_to_use > results/lab4_iq_nolq_report.txt
+
+# Task 3a: Branch predictors on qnn
+python3 framework/sweep.py --name lab4_bp_qnn --bench qnn --bench-args "8 2799" \
+  --base "--cpu o3" --vary bp=local,bimode,tournament,tage,ltage,tage_sc_l --jobs 6
+python3 framework/report.py results/lab4_bp_qnn.csv cycles ipc \
+  bp_committed bp_mispredicts bp_miss_rate bp_mpki squash_ratio > results/lab4_bp_qnn_report.txt
+
+# Task 3b: Branch predictors on branchy modes 0, 1, 2
+for m in 0 1 2; do
+  python3 framework/sweep.py --name lab4_branchy$m --bench branchy \
+    --bench-args "$m 4096 50 2799" --base "--cpu o3" \
+    --vary bp=local,bimode,tournament,tage,tage_sc_l --jobs 5
+  python3 framework/report.py results/lab4_branchy$m.csv insts cycles ipc \
+    bp_committed bp_mispredicts bp_miss_rate squashed_insts l1d_mpki > results/lab4_branchy${m}_report.txt
+done
+
+# Task 4d: Counter update lag verification (mode 2 experiment + mandatory mode 0 control)
+python3 framework/sweep.py --name lab4_lag --bench branchy --bench-args "2 4096 50 2799" \
+  --base "--cpu o3 --bp local" --vary width=1,2,3,4,6,8 --jobs 6
+python3 framework/report.py results/lab4_lag.csv cycles ipc \
+  bp_committed bp_mispredicts bp_miss_rate squashed_insts squash_ratio > results/lab4_lag_report.txt
+
+python3 framework/sweep.py --name lab4_lag0 --bench branchy --bench-args "0 4096 50 2799" \
+  --base "--cpu o3 --bp local" --vary width=1,2,3,4,6,8 --jobs 6
+python3 framework/report.py results/lab4_lag0.csv cycles ipc \
+  bp_mispredicts bp_miss_rate squashed_insts squash_ratio > results/lab4_lag0_report.txt
+
+# Task 5: Width x branch predictor interaction on branchy mode 0
+python3 framework/sweep.py --name lab4_wxbp --bench branchy --bench-args "0 4096 50 2799" \
+  --base "--cpu o3" --vary width=1,2,4,8 --vary bp=local,tage --jobs 8
+python3 framework/report.py results/lab4_wxbp.csv cycles ipc \
+  bp_mispredicts bp_miss_rate squashed_insts squash_ratio > results/lab4_wxbp_report.txt
+
+# Task 6: BTB capacity sweep on qnn
+python3 framework/sweep.py --name lab4_btb --bench qnn --bench-args "8 2799" \
+  --base "--cpu o3 --bp tournament" --vary btb-entries=8,32,128,512,4096 --jobs 5
+python3 framework/report.py results/lab4_btb.csv cycles ipc \
+  bp_mispredicts bp_miss_predictor bp_miss_btb btb_hit_rate > results/lab4_btb_report.txt
+
+# Task 7: Combined all-in core scaling on qnn
+python3 framework/sweep.py --name lab4_allin --bench qnn --bench-args "8 2799" \
+  --base "--cpu o3 --width 8 --rob 384 --iq 128 --lq 128 --sq 64 --int-regs 512 --bp tage_sc_l" \
+  --vary l1d-size=32kB --jobs 1
+python3 framework/report.py results/lab4_allin.csv cycles ipc \
+  rob_full_events iq_full_events lq_full_events sq_full_events \
+  bp_miss_rate l1d_mlp load_to_use squash_ratio > results/lab4_allin_report.txt
+
+# Thinking Question 1: Verify Lab 3 Q6 under timing CPU
+python3 framework/sweep.py --name lab4_l3timing --bench qnn --bench-args "8 2799" \
+  --base "--cpu timing --l1d-size 64kB --l1d-assoc 4" \
+  --vary l1d-repl=lru,mru,random,lfu,bip --jobs 5
+python3 framework/report.py results/lab4_l3timing.csv cycles ipc \
+  l1d_misses l1d_mshr_misses l1d_mlp > results/lab4_l3timing_report.txt
+\end{lstlisting}
+
+\end{document}

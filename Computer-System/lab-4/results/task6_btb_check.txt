@@ -1,0 +1,16 @@
+[system.cpu.branchPred.btb]
+type=SimpleBTB
+children=btbIndexingPolicy btbReplPolicy power_state
+associativity=1
+btbIndexingPolicy=system.cpu.branchPred.btb.btbIndexingPolicy
+btbReplPolicy=system.cpu.branchPred.btb.btbReplPolicy
+clk_domain=system.clk_domain
+eventq_index=0
+instShiftAmt=0
+numEntries=32
+numThreads=1
+power_model=
+power_state=system.cpu.branchPred.btb.power_state
+tagBits=16
+
+[system.cpu.branchPred.btb.btbIndexingPolicy]
