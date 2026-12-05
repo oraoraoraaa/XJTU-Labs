@@ -1,0 +1,62 @@
+<?xml version='1.0' encoding='utf-8'?>
+<wave_config>
+  <wave_state>
+   </wave_state>
+  <db_ref_list>
+    <db_ref path="D:/Local/Github/XJTU-Labs/Computer-Organization/lab-5/lab5-verilog/.verification/tb_mips_single_cycle.wdb" id="1">
+      <top_modules>
+        <top_module name="tb_mips_single_cycle" />
+      </top_modules>
+    </db_ref>
+  </db_ref_list>
+  <zoom_setting>
+    <ZoomStartTime time="95.000 ns" />
+    <ZoomEndTime time="155.000 ns" />
+    <Cursor1Time time="95.000 ns" />
+  </zoom_setting>
+  <column_width_setting>
+   </column_width_setting>
+  <WVObjectSize size="9" />
+  <wvobject fp_name="/tb_mips_single_cycle/clk" type="logic">
+    <obj_property name="ElementShortName">clk</obj_property>
+    <obj_property name="ObjectShortName">clk</obj_property>
+  </wvobject>
+  <wvobject fp_name="/tb_mips_single_cycle/pc" type="array">
+    <obj_property name="ElementShortName">pc[31:0]</obj_property>
+    <obj_property name="ObjectShortName">pc[31:0]</obj_property>
+    <obj_property name="Radix">HEXRADIX</obj_property>
+  </wvobject>
+  <wvobject fp_name="/tb_mips_single_cycle/instr" type="array">
+    <obj_property name="ElementShortName">instr[31:0]</obj_property>
+    <obj_property name="ObjectShortName">instr[31:0]</obj_property>
+    <obj_property name="Radix">HEXRADIX</obj_property>
+  </wvobject>
+  <wvobject fp_name="/tb_mips_single_cycle/dut/memRead" type="logic">
+    <obj_property name="ElementShortName">memRead</obj_property>
+    <obj_property name="ObjectShortName">memRead</obj_property>
+  </wvobject>
+  <wvobject fp_name="/tb_mips_single_cycle/memWrite" type="logic">
+    <obj_property name="ElementShortName">memWrite</obj_property>
+    <obj_property name="ObjectShortName">memWrite</obj_property>
+  </wvobject>
+  <wvobject fp_name="/tb_mips_single_cycle/dut/memToReg" type="array">
+    <obj_property name="ElementShortName">memToReg[1:0]</obj_property>
+    <obj_property name="ObjectShortName">memToReg[1:0]</obj_property>
+    <obj_property name="Radix">BINARYRADIX</obj_property>
+  </wvobject>
+  <wvobject fp_name="/tb_mips_single_cycle/aluResult" type="array">
+    <obj_property name="ElementShortName">aluResult[31:0]</obj_property>
+    <obj_property name="ObjectShortName">aluResult[31:0]</obj_property>
+    <obj_property name="Radix">HEXRADIX</obj_property>
+  </wvobject>
+  <wvobject fp_name="/tb_mips_single_cycle/memWriteData" type="array">
+    <obj_property name="ElementShortName">memWriteData[31:0]</obj_property>
+    <obj_property name="ObjectShortName">memWriteData[31:0]</obj_property>
+    <obj_property name="Radix">HEXRADIX</obj_property>
+  </wvobject>
+  <wvobject fp_name="/tb_mips_single_cycle/wbData" type="array">
+    <obj_property name="ElementShortName">wbData[31:0]</obj_property>
+    <obj_property name="ObjectShortName">wbData[31:0]</obj_property>
+    <obj_property name="Radix">HEXRADIX</obj_property>
+  </wvobject>
+</wave_config>

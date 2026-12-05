@@ -1,0 +1,63 @@
+<?xml version='1.0' encoding='utf-8'?>
+<wave_config>
+  <wave_state>
+   </wave_state>
+  <db_ref_list>
+    <db_ref path="D:/Local/Github/XJTU-Labs/Computer-Organization/lab-5/lab5-verilog/.verification/tb_controller.wdb" id="1">
+      <top_modules>
+        <top_module name="tb_controller" />
+      </top_modules>
+    </db_ref>
+  </db_ref_list>
+  <zoom_setting>
+    <ZoomStartTime time="0.000 ns" />
+    <ZoomEndTime time="80.000 ns" />
+    <Cursor1Time time="0.000 ns" />
+  </zoom_setting>
+  <column_width_setting>
+   </column_width_setting>
+  <WVObjectSize size="10" />
+  <wvobject fp_name="/tb_controller/op" type="array">
+    <obj_property name="ElementShortName">op[5:0]</obj_property>
+    <obj_property name="ObjectShortName">op[5:0]</obj_property>
+    <obj_property name="Radix">BINARYRADIX</obj_property>
+  </wvobject>
+  <wvobject fp_name="/tb_controller/regDst" type="logic">
+    <obj_property name="ElementShortName">regDst</obj_property>
+    <obj_property name="ObjectShortName">regDst</obj_property>
+  </wvobject>
+  <wvobject fp_name="/tb_controller/aluSrc" type="logic">
+    <obj_property name="ElementShortName">aluSrc</obj_property>
+    <obj_property name="ObjectShortName">aluSrc</obj_property>
+  </wvobject>
+  <wvobject fp_name="/tb_controller/regWrite" type="logic">
+    <obj_property name="ElementShortName">regWrite</obj_property>
+    <obj_property name="ObjectShortName">regWrite</obj_property>
+  </wvobject>
+  <wvobject fp_name="/tb_controller/memRead" type="logic">
+    <obj_property name="ElementShortName">memRead</obj_property>
+    <obj_property name="ObjectShortName">memRead</obj_property>
+  </wvobject>
+  <wvobject fp_name="/tb_controller/memWrite" type="logic">
+    <obj_property name="ElementShortName">memWrite</obj_property>
+    <obj_property name="ObjectShortName">memWrite</obj_property>
+  </wvobject>
+  <wvobject fp_name="/tb_controller/memToReg" type="array">
+    <obj_property name="ElementShortName">memToReg[1:0]</obj_property>
+    <obj_property name="ObjectShortName">memToReg[1:0]</obj_property>
+    <obj_property name="Radix">BINARYRADIX</obj_property>
+  </wvobject>
+  <wvobject fp_name="/tb_controller/extOp" type="logic">
+    <obj_property name="ElementShortName">extOp</obj_property>
+    <obj_property name="ObjectShortName">extOp</obj_property>
+  </wvobject>
+  <wvobject fp_name="/tb_controller/branch" type="logic">
+    <obj_property name="ElementShortName">branch</obj_property>
+    <obj_property name="ObjectShortName">branch</obj_property>
+  </wvobject>
+  <wvobject fp_name="/tb_controller/aluOp" type="array">
+    <obj_property name="ElementShortName">aluOp[2:0]</obj_property>
+    <obj_property name="ObjectShortName">aluOp[2:0]</obj_property>
+    <obj_property name="Radix">BINARYRADIX</obj_property>
+  </wvobject>
+</wave_config>

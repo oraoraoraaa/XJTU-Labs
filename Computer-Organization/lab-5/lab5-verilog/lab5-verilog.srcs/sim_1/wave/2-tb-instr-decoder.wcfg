@@ -1,0 +1,81 @@
+<?xml version='1.0' encoding='utf-8'?>
+<wave_config>
+  <wave_state>
+   </wave_state>
+  <db_ref_list>
+    <db_ref path="D:/Local/Github/XJTU-Labs/Computer-Organization/lab-5/lab5-verilog/.verification/tb_instr_decoder.wdb" id="1">
+      <top_modules>
+        <top_module name="tb_instr_decoder" />
+      </top_modules>
+    </db_ref>
+  </db_ref_list>
+  <zoom_setting>
+    <ZoomStartTime time="0.000 ns" />
+    <ZoomEndTime time="100.000 ns" />
+    <Cursor1Time time="0.000 ns" />
+  </zoom_setting>
+  <column_width_setting>
+   </column_width_setting>
+  <WVObjectSize size="14" />
+  <wvobject fp_name="/tb_instr_decoder/instr" type="array">
+    <obj_property name="ElementShortName">instr[31:0]</obj_property>
+    <obj_property name="ObjectShortName">instr[31:0]</obj_property>
+    <obj_property name="Radix">HEXRADIX</obj_property>
+  </wvobject>
+  <wvobject fp_name="/tb_instr_decoder/op" type="array">
+    <obj_property name="ElementShortName">op[5:0]</obj_property>
+    <obj_property name="ObjectShortName">op[5:0]</obj_property>
+    <obj_property name="Radix">BINARYRADIX</obj_property>
+  </wvobject>
+  <wvobject fp_name="/tb_instr_decoder/func" type="array">
+    <obj_property name="ElementShortName">func[5:0]</obj_property>
+    <obj_property name="ObjectShortName">func[5:0]</obj_property>
+    <obj_property name="Radix">BINARYRADIX</obj_property>
+  </wvobject>
+  <wvobject fp_name="/tb_instr_decoder/valid_instr" type="logic">
+    <obj_property name="ElementShortName">valid_instr</obj_property>
+    <obj_property name="ObjectShortName">valid_instr</obj_property>
+  </wvobject>
+  <wvobject fp_name="/tb_instr_decoder/is_nop" type="logic">
+    <obj_property name="ElementShortName">is_nop</obj_property>
+    <obj_property name="ObjectShortName">is_nop</obj_property>
+  </wvobject>
+  <wvobject fp_name="/tb_instr_decoder/regDst" type="logic">
+    <obj_property name="ElementShortName">regDst</obj_property>
+    <obj_property name="ObjectShortName">regDst</obj_property>
+  </wvobject>
+  <wvobject fp_name="/tb_instr_decoder/aluSrc" type="logic">
+    <obj_property name="ElementShortName">aluSrc</obj_property>
+    <obj_property name="ObjectShortName">aluSrc</obj_property>
+  </wvobject>
+  <wvobject fp_name="/tb_instr_decoder/regWrite" type="logic">
+    <obj_property name="ElementShortName">regWrite</obj_property>
+    <obj_property name="ObjectShortName">regWrite</obj_property>
+  </wvobject>
+  <wvobject fp_name="/tb_instr_decoder/memRead" type="logic">
+    <obj_property name="ElementShortName">memRead</obj_property>
+    <obj_property name="ObjectShortName">memRead</obj_property>
+  </wvobject>
+  <wvobject fp_name="/tb_instr_decoder/memWrite" type="logic">
+    <obj_property name="ElementShortName">memWrite</obj_property>
+    <obj_property name="ObjectShortName">memWrite</obj_property>
+  </wvobject>
+  <wvobject fp_name="/tb_instr_decoder/memToReg" type="array">
+    <obj_property name="ElementShortName">memToReg[1:0]</obj_property>
+    <obj_property name="ObjectShortName">memToReg[1:0]</obj_property>
+    <obj_property name="Radix">BINARYRADIX</obj_property>
+  </wvobject>
+  <wvobject fp_name="/tb_instr_decoder/extOp" type="logic">
+    <obj_property name="ElementShortName">extOp</obj_property>
+    <obj_property name="ObjectShortName">extOp</obj_property>
+  </wvobject>
+  <wvobject fp_name="/tb_instr_decoder/branch" type="logic">
+    <obj_property name="ElementShortName">branch</obj_property>
+    <obj_property name="ObjectShortName">branch</obj_property>
+  </wvobject>
+  <wvobject fp_name="/tb_instr_decoder/aluCtrl" type="array">
+    <obj_property name="ElementShortName">aluCtrl[2:0]</obj_property>
+    <obj_property name="ObjectShortName">aluCtrl[2:0]</obj_property>
+    <obj_property name="Radix">BINARYRADIX</obj_property>
+  </wvobject>
+</wave_config>

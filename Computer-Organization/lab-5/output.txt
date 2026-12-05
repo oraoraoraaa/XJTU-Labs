@@ -1,0 +1,7 @@
+﻿Vivado XSim 2026.1 - Lab 5 self-checking behavioral simulations
+Clock period 10 ns; combinational decoders/ALU and single-cycle MIPS processor.
+PASS tb_alu_ctrl: 8 directed + 512 exhaustive (aluOp,func) + 1000 random ALU checks
+PASS tb_controller: 8 directed + all 64 opcodes verified
+PASS tb_instr_decoder: 10 directed + opcode/func/shamt sweeps + 2000 random 32-bit instructions
+PASS tb_mips_single_cycle: 30 cycles, all 8 instructions (addu/subu/ori/lw/sw/beq/lui/nop) and architectural state verified
+ALL 4 TESTBENCHES PASSED
