@@ -1,0 +1,8 @@
+version                    insts            cycles               ipc   l1d_mshr_misses   rob_full_events    iq_full_events    lq_full_events fetch_cache_linesicache_stall_cycles
+qnn                      5800766           1102090             5.263             12828                 0             67144            212524              4546              9522
+qnn_dotp8my               720270            367109             1.962             12828                 0             31925            188812              4558              9555
+qnn_dotp8                 821902            373879             2.198             12828                 0             33515            159266              4553              9540
+qnn_dotp8u4               562078            357561             1.572             12828                 0             31971            159752             63042            127015
+qnn_dotp8x2               681598            251779             2.707             12828                 0             31957             64736              7842             16096
+qnn_dotp8x4               574686            285603             2.012             12828                 0             31971                59             60334            121034
+qnn_dotp8x4c              518350            239322             2.166             12832                 0             31909             83549              6794             14035

@@ -1,0 +1,2 @@
+d21731525914db3f761429cf94934e79 bench/bin/riscv/qnn
+78e4ab24343f0f44ab143a661b2a800e bench/bin/riscv/qnn_dotp8my

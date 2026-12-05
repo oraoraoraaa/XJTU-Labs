@@ -1,0 +1,10 @@
+Warning: Header file <capstone/capstone.h> not found.
+         This host has no capstone library installed.
+Warning: Info: Compatible header file <linux/kvm.h> not found, disabling KVM
+         support.
+Warning: Header file <png.h> not found.
+         This host has no libpng library.
+         Disabling support for PNG framebuffers.
+Warning: Can't find library for POSIX clocks.
+Warning: Couldn't find HDF5 C++ libraries. Disabling HDF5 support.
+Warning: Cannot enable KVM, host seems to lack KVM support

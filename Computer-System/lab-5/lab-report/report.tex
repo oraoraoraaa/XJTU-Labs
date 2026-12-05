@@ -1,0 +1,578 @@
+\documentclass[12pt,a4paper,fontset=mac]{ctexart}
+\usepackage[margin=2.1cm]{geometry}
+\usepackage{graphicx,booktabs,amsmath,amssymb,float,xcolor,listings,array}
+\usepackage[hidelinks]{hyperref}
+
+\setCJKmonofont{PingFang SC}
+\graphicspath{{images/}}
+\setlength{\emergencystretch}{3em}
+\setlength{\parskip}{0.25em}
+\renewcommand{\arraystretch}{1.15}
+
+\lstset{
+  language=C++,
+  basicstyle=\ttfamily\footnotesize,
+  keywordstyle=\color{blue!70!black},
+  commentstyle=\color{green!45!black},
+  stringstyle=\color{orange!60!black},
+  showstringspaces=false,
+  breaklines=true,
+  breakatwhitespace=false,
+  columns=fullflexible,
+  keepspaces=true,
+  frame=single,
+  tabsize=4,
+  aboveskip=0.6em,
+  belowskip=0.6em
+}
+
+\newcommand{\ttb}[1]{\texttt{\detokenize{#1}}}
+\newcommand{\reporttitle}{实验五：软硬件协同设计 I —— 自定义指令 \texorpdfstring{\texttt{dotp8}}{dotp8}}
+\newcommand{\authname}{姓名}
+\newcommand{\authid}{学号}
+\newcommand{\class}{班级}
+
+\title{\reporttitle}
+\author{\small\authname：\underline{李祥熙}\quad
+\authid：\underline{2234412799}\quad\class：\underline{计算机2301}}
+\date{2026年12月5日}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+本实验针对量化多层感知机 \texttt{qnn}（$784 \to 128 \to 10$，\texttt{int8\_t} 权重与激活、\texttt{int32\_t} 累加，负载参数 \texttt{8 2799}，共 $813{,}056$ 次 MAC 运算）开展 RISC-V 指令集层面的软硬件协同优化。在不改动 O3 核内队列与缓存规模的前提下，在 gem5 译码器 \texttt{decoder.isa} 的 \texttt{custom-0}（\texttt{0x0b}，\texttt{OPCODE5 = 0x02}）槽位实现 8 路有符号整数点积累加指令 \texttt{dotp8}（绑定 \texttt{SimdMultAccOp}，读-改-写 \texttt{Rd\_sd}），并在 \texttt{bench/src/qnn.c} 的 \texttt{DOTP8\_ACC == 9} 分支编写指针步进版本 \texttt{qnn\_dotp8my}。经 \texttt{atomic} 核检验，基线及全部 6 个 \texttt{dotp8} 变体输出逐位一致的 \texttt{checksum = 0x55357a77} 与分类直方图 \texttt{0 1 0 2 1 0 0 0 0 4}。在 O3 默认 3 周期延迟下，单累加器版 \texttt{qnn\_dotp8} 将动态指令数缩减 $7.058\times$（$5{,}800{,}766 \to 821{,}902$，事前预测 $820{,}798$ 的 $+1{,}104$ 差额精确源自 1,104 次调用各多 1 条非循环指令），但受 $101{,}632 \times 3 = 304{,}896$ 周期的循环携带依赖链限制仅提速 $2.948\times$（\texttt{qnn\_dotp8my} 更精简至 $720{,}270$ 条指令与 $367{,}109$ 周期、提速 $3.002\times$）。三组严格单变量对照进一步表明：（1）仅 $4\times$ 展开不拆链（\texttt{qnn\_dotp8u4}）仅达 $357{,}561$ 周期，拆分为 4 累加器（\texttt{qnn\_dotp8x4}）降至 $285{,}603$ 周期（$-20.12\%$）；（2）消除 3 条索引指令使循环从 66 B 缩至 60 B 并落入单个 64 B 取指块（\texttt{qnn\_dotp8x4c}），将 \texttt{fetch\_cache\_lines} 削减 $8.88\times$、总周期压至 $239{,}322$ 周期（\textbf{4.605$\times$} 加速）；（3）所有变体发往 L2 的真实流量 \texttt{l1d\_mshr\_misses} 几乎恒定在 $12{,}828$--$12{,}832$，暴露出面向实验六（DMA 独立硬件加速器）的访存与加载队列（\texttt{lq\_full\_events = 83,549}）协同天花板。
+\end{abstract}
+
+\clearpage
+\tableofcontents
+\newpage
+
+\section{实验环境与方法约定}
+\begin{itemize}
+  \item \textbf{实验目录}：\texttt{/Users/rinalic/Local/Github/XJTU-Labs/\allowbreak Computer-System/lab-5}，通过符号链接复用 \texttt{bench}、\texttt{framework} 与 \texttt{gem5}；原始 CSV 与验证日志保存在 \texttt{lab-5/results/}，源码补丁与片段保存在 \texttt{lab-5/src/}，分析图表保存在 \texttt{lab-5/lab-report/images/}；
+  \item \textbf{交叉编译与基线保护}：交叉编译通过 \texttt{bench/build.sh}（容器 \texttt{colima-cssys}）完成，确保基线二进制 \texttt{bench/bin/riscv/qnn} 保持原始摘要不变；
+  \item \textbf{基准工作负载与随机种子}：统一采用学号后四位随机种子 \texttt{--bench-args "8 2799"}（十六进制 \texttt{0x00000aef}，共 8 个样本，每个样本 $784\times 128 + 128\times 10 = 101{,}632$ 次 MAC，8 样本共 $813{,}056$ 次 MAC）；默认延迟 \texttt{--dotp8-lat 3}，发往 L2 的真实流量统一以 \texttt{l1d\_mshr\_misses} 度量。
+\end{itemize}
+
+\section{任务一：动手前定量分析与指令数预测}
+\subsection{任务 1a：基线 \texorpdfstring{\texttt{qnn}}{qnn} 内循环反汇编与字节数计算}
+使用 \texttt{riscv64-linux-gnu-objdump -d --no-show-raw-insn bench/bin/riscv/qnn} 导出基线 \texttt{dot\_i8} 反汇编代码：
+\begin{lstlisting}
+0000000000010a80 <dot_i8>:
+   10a80: blez a2, 10b00
+   10a84: mv   a5, a0
+   10a86: add  a2, a2, a0
+   10a88: li   a0, 0
+   10a8a..10abe: 14条对齐 nop (13条4B nop + 1条2B c.nop @ 0x10abe)
+   10ac0: lb   a4, 0(a5)       # [4 B] 读取 a[i]
+   10ac4: lb   a3, 0(a1)       # [4 B] 读取 b[i]
+   10ac8: addi a5, a5, 1       # [2 B, RVC] 指针 pa++
+   10aca: addi a1, a1, 1       # [2 B, RVC] 指针 pb++
+   10acc: mulw a4, a4, a3      # [4 B] 1 次 int8 乘法
+   10ad0: addw a0, a0, a4      # [2 B, RVC] 累加到 acc
+   10ad2: bne  a2, a5, 10ac0   # [4 B] 回边条件分支
+   10ad6: ret                  # [2 B, RVC] 函数返回
+\end{lstlisting}
+\begin{enumerate}
+  \item \textbf{内层循环指令数与单次迭代工作量}：从循环入口 \texttt{0x10ac0} 到回边分支 \texttt{0x10ad2} 共包含 \textbf{7 条指令}，每次迭代完成 \textbf{1 次乘加运算（MAC）}；
+  \item \textbf{循环体总字节数}：依据实际地址差，回边分支位于 \texttt{0x10ad2} 且下一条指令 \texttt{ret} 位于 \texttt{0x10ad6}（故该 \texttt{bne} 指令长度为 $4$ 字节），因此循环体总字节数为：
+  \[
+    \texttt{0x10ad2} + 4 - \texttt{0x10ac0} = \texttt{0x16} = \mathbf{22\text{ 字节}}
+  \]
+  其中含 4 条 4 B 标准指令与 3 条 2 B 压缩指令（$4\times 4 + 3\times 2 = 22$ B）。
+\end{enumerate}
+
+\subsection{任务 1b：ROI 内热点占比与 Amdahl 指令数上界}
+\begin{enumerate}\setcounter{enumi}{2}
+  \item \textbf{8 样本 ROI 总乘加运算次数}：单样本为 $784 \times 128 + 128 \times 10 = 101{,}632$ 次 MAC，8 个样本共执行：
+  \[
+    N_{\text{MAC}} = 8 \times 101{,}632 = \mathbf{813{,}056\text{ 次}}
+  \]
+  \item \textbf{\texttt{dot\_i8} 内层循环动态指令总数}：每次 MAC 消耗 7 条循环内指令，因此：
+  \[
+    I_{\text{loop, base}} = 7 \times 813{,}056 = \mathbf{5{,}691{,}392\text{ 条}}
+  \]
+  \item \textbf{热点循环占比}：在种子 \texttt{2799} 下基线 \texttt{qnn} ROI 实测总指令数 $I_{\text{total, base}} = 5{,}800{,}766$（与实验四相同参数一致），故内层循环占总指令数百分比为：
+  \[
+    f_{\text{loop}} = \frac{5{,}691{,}392}{5{,}800{,}766} = \mathbf{98.114\%}
+  \]
+  循环外（包含 \texttt{dot\_i8} 序言/尾声、\texttt{infer} 外层循环与重定量化分支等）共贡献 $I_{\text{non-loop, base}} = 5{,}800{,}766 - 5{,}691{,}392 = 109{,}374$ 条指令（占 $1.886\%$）；
+  \item \textbf{Amdahl 指令数理论缩减上限}：若将内层循环全部压缩至 0 条指令，总指令数最多缩减为原来的 $1/53.036$（即缩减倍数极限为 $\mathbf{53.036\times}$）：
+  \[
+    S_{\text{Amdahl, inst}} = \frac{5{,}800{,}766}{109{,}374} = \mathbf{53.036\times}
+  \]
+\end{enumerate}
+
+\subsection{任务 1c：动手前预测改写后的指令数与周期数}
+\begin{enumerate}\setcounter{enumi}{6}
+  \item \textbf{（必答）预测 \texttt{qnn\_dotp8} 总指令数}：
+  \begin{itemize}
+    \item 非循环部分指令数：$I_{\text{non-loop}} = 5{,}800{,}766 - 5{,}691{,}392 = 109{,}374$ 条；
+    \item 新循环迭代次数：单条 \texttt{dotp8} 处理 8 组元素，总迭代次数 $= 813{,}056 / 8 = 101{,}632$ 次；
+    \item 新循环指令数：按单次迭代 7 条指令（2 条 \texttt{ld} + 1 条 \texttt{dotp8} + 3 条指针/计数更新 + 1 条回边分支），新循环贡献 $101{,}632 \times 7 = 711{,}424$ 条；
+    \item \textbf{预测总指令数} $= 109{,}374 + 711{,}424 = \mathbf{820{,}798\text{ 条}}$（实际在任务 6a 中测得 $821{,}902$ 条，两者仅差 $+1{,}104$ 条——恰好对应 $1{,}104$ 次 \texttt{dot\_i8} 调用中每次多执行 1 条非循环指令）。
+  \end{itemize}
+  \item \textbf{预测执行周期数缩减幅度及理由}：虽然动态指令数预计缩减约 $7.07\times$，但不能按恒定 IPC 线性外推至 $\approx 7\times$ 周期加速。因为在默认 \texttt{dotp8-lat = 3} 下，单累加器版本的全部 $101{,}632$ 次 \texttt{dotp8} 形成一条长度达 $101{,}632 \times 3 = 304{,}896$ 周期的串行真数据依赖链，从而将相对基线（$1{,}102{,}090$ 周期）的周期缩减幅度严格封顶于 $< 1{,}102{,}090 / 304{,}896 = 3.61\times$；考虑外层与序言开销后，预计总周期将缩减为基线的约 \textbf{1/3（约 $3\times$ 加速）}。
+\end{enumerate}
+
+\section{任务二：确定自定义指令编码空间}
+\subsection{任务 2a：统计 \texorpdfstring{\texttt{OPCODE5}}{OPCODE5} 占用情况}
+\begin{enumerate}
+  \item \textbf{已占用与空闲槽位}：提取 \texttt{gem5/src/arch/riscv/isa/decoder.isa} 中 \texttt{decode OPCODE5} 的一级分派项，在添加 \texttt{dotp8} 之前共有 \textbf{18 个槽位}被占用：\texttt{0x00}, \texttt{0x01}, \texttt{0x03}, \texttt{0x04}, \texttt{0x05}, \texttt{0x06}, \texttt{0x08}, \texttt{0x09}, \texttt{0x0b}, \texttt{0x0c}, \texttt{0x0d}, \texttt{0x0e}, \texttt{0x15}, \texttt{0x18}, \texttt{0x19}, \texttt{0x1b}, \texttt{0x1c}, \texttt{0x1e}。32 个主槽位中共空闲 \textbf{14 个}（插入本次 \texttt{0x02} 后剩 13 个空闲）；
+  \item \textbf{4 个 \texttt{custom} 槽位及标准空槽保护}：\texttt{custom-0}（\texttt{0x02}）、\texttt{custom-1}（\texttt{0x0a}）与 \texttt{custom-2}（\texttt{0x16}）处于空闲状态，而 \texttt{custom-3}（\texttt{0x1e}）已被占用。其余 11 个非 custom 空槽均由 RISC-V 国际基金会保留给未来的官方标准指令扩展，若自定义指令随意占用这些空槽，将会与未来标准硬件发生二进制编码冲突、丧失向后兼容性。
+\end{enumerate}
+
+\subsection{任务 2b：分析 \texorpdfstring{\texttt{custom-3}}{custom-3} 与 \texorpdfstring{\texttt{M5Op}}{M5Op} 伪指令}
+\begin{enumerate}\setcounter{enumi}{2}
+  \item \textbf{\texttt{ROI\_BEGIN()}/\texttt{ROI\_END()} 与 \texttt{M5Op} 机制}：核查 \texttt{bench/include/bench.h} 与 \texttt{gem5/src/arch/riscv/\allowbreak isa/formats/m5ops.isa}，\texttt{ROI\_BEGIN()} 与 \texttt{ROI\_END()} 均展开为内联汇编 \texttt{M5OP\_RAW(0x8400007b)}（低 7 位 \texttt{opcode = 0x7b} 即 \texttt{custom-3}，高 7 位 \texttt{funct7 = 0x42} 对应 \texttt{dump\_reset\_stats} 功能号，输入输出参数通过 \texttt{a0}/\texttt{a1} 传递）。执行该伪指令时无需链接 C++ \texttt{libm5.a}，直接进入 gem5 的 \texttt{PseudoOp} 回调 \texttt{pseudo\_inst::pseudoInst()} 将当前统计转储清零，使 \texttt{stats.txt} 自动切分为启动段、内核 ROI 段与收尾段；
+  \item \textbf{（必答）对比 \texttt{m5\_reset\_stats}（\texttt{M5Op}）与 \texttt{dotp8}}：
+  \begin{itemize}
+    \item \textbf{实现机制}：两者都占用 \texttt{decoder.isa} 的 \texttt{custom} 主编码并在 C 侧借助原始机器码内联汇编码（\texttt{.long}/\texttt{.insn}）发射，但 \texttt{M5Op} 采用 \texttt{PseudoOp} 模板并带有 \texttt{IsNonSpeculative} 与 \texttt{IsSerializeAfter} 标志（无功能单元类别 \texttt{No\_OpClass}），强制流水线串行化后直接调用宿主 C++ 函数操作模拟器状态；而 \texttt{dotp8} 采用标准 \texttt{ROp} 模板与普通架构寄存器（\texttt{Rd\_sd}, \texttt{Rs1\_ud}, \texttt{Rs2\_ud}），可正常参与 O3 寄存器重命名、投机乱序调度并映射到 \texttt{SimdMultAccOp} 功能单元；
+    \item \textbf{设计意图}：\texttt{M5Op} 仅作为仿真环境边界控制与统计桩点，不对应任何真实芯片算术电路；\texttt{dotp8} 则是面向实际向量/SIMD 硬件数据通路的计算加速指令。
+  \end{itemize}
+  \item \textbf{\texttt{custom-3} 冲突对真实芯片可移植性的后果}：如果某真实 RISC-V 芯片把 \texttt{custom-3}（\texttt{0x7b}）分配给了其他厂商扩展，直接运行包含 \texttt{0x8400007b} 的程序时，若对应子编码未定义会触发非法指令异常（Illegal Instruction Trap）；若对应子编码恰好合法，则会\textbf{在无任何报错的前提下静默执行成该芯片的其他自定义操作}，篡改寄存器或内存状态并导致不可预知的逻辑错误。
+\end{enumerate}
+
+\subsection{任务 2c：确定 \texorpdfstring{\texttt{dotp8}}{dotp8} 编码}
+\begin{enumerate}\setcounter{enumi}{5}
+  \item 在 \texttt{decode OPCODE5} 中应填入的数值是 \textbf{\texttt{0x02}}，在 \texttt{.insn} 伪指令中应填入的数值是 \textbf{\texttt{0x0b}}。两者不同是因为 32 位 RISC-V 指令的 \texttt{opcode[1:0]} 固定为 \texttt{11}$_2$，\texttt{decoder.isa} 在判断完四分象限 \texttt{QUADRANT=0x3} 后仅按高 5 位 \texttt{opcode[6:2]}（\texttt{0x0b >> 2 = 0x02}）索引 \texttt{OPCODE5}，而汇编器 \texttt{.insn r} 需提供完整 7 位 \texttt{opcode}。
+\end{enumerate}
+
+\section{任务三：在 gem5 译码器中实现 \texorpdfstring{\texttt{dotp8}}{dotp8} 并重编译}
+\subsection{前置设计问题分析}
+\begin{enumerate}
+  \item \textbf{为何使用无符号 \texttt{Rs1\_ud} 右移而非有符号 \texttt{Rs1\_sd}}：\texttt{Rs1\_ud}（\texttt{uint64\_t}）执行右移时遵循逻辑右移（高位补 0），取出第 $k$ 个字节再强转为 \texttt{(int8\_t)} 即可无误地保留 $[-128, 127]$ 的 8 位补码符号；若对有符号 \texttt{Rs1\_sd}（\texttt{int64\_t}）右移，则执行算术右移（高位按第 63 位符号扩展），若再做位移组合或带符号掩码极易引入符号污染错误，同时 \texttt{>>} 负数的语言细节亦不如无符号清晰安全；
+  \item \textbf{累加变量为何使用 \texttt{int64\_t} 而非 \texttt{int32\_t}}：先核验本程序最坏情形——输入层 $784 = 98 \times 8$，若每对元素均取绝对值最大乘积 $127 \times (-128)$（或 $(-128)\times(-128)$），单次 \texttt{dotp8} 为 $8 \times 127 \times (-128) = -130{,}048$，连续累加 98 次为 $-130{,}048 \times 98 = \mathbf{-12{,}744{,}704}$（正向最大为 $8 \times 128^2 \times 98 = +12{,}845{,}056$），虽然在 \texttt{qnn} 中尚未超出 \texttt{int32\_t} 范围（$[-2^{31}, 2^{31}-1]$）。然而从 \textbf{RV64 指令集接口设计}角度看，通用目的寄存器 \texttt{Rd\_sd} 为 64 位宽度，通用调用者可能向 \texttt{rd} 传入超出 32 位范围的初始累加值，或在超过 16,384 次迭代的超大矩阵点积中突破 32 位饱和边界；且 C++ 中有符号 32 位整数溢出属于未定义行为（UB），使用 64 位 \texttt{int64\_t} 可直接与 64 位寄存器宽度对齐并杜绝溢出截断；
+  \item \textbf{若省略 \texttt{SimdMultAccOp} 的两方面后果}：（i）不填 \texttt{OpClass} 时默认落入基础整数算术类 \texttt{IntAlu}，对应 1 周期执行延迟，无法合理建模 8 路乘加树在 2 GHz 下的组合逻辑深度；（ii）实验框架 \texttt{--dotp8-lat} 仅修改 \texttt{SIMD\_Unit} 中 \texttt{SimdMultAcc} 的延迟，省略后会导致任务 6b 的延迟扫描参数完全失效（始终停留在 1 周期）。
+\end{enumerate}
+
+\subsection{\texttt{decoder.isa} 代码改动与生成验证}
+在 \texttt{gem5/src/arch/riscv/isa/decoder.isa} 第 1336--1352 行插入 \texttt{dotp8} 实现，\texttt{lab-5/src/decoder.isa.diff} 如下：
+\begin{lstlisting}
+--- gem5/src/arch/riscv/isa/decoder.isa.lab5bak	2026-10-28 21:55:19
++++ gem5/src/arch/riscv/isa/decoder.isa	2026-10-28 21:55:19
+@@ -1330,6 +1330,24 @@
+                 }}, {{
+                     EA = Rs1 + Vs2_ud[vs2ElemIdx];
+                 }}, inst_flags=SimdIndexedLoadOp);
++            }
++        }
++
++        // ==== lab5: custom-0 (opcode 0x0b) ====
++        // dotp8 rd, rs1, rs2
++        //   rd += sum_{k=0..7} (int8_t)rs1[k] * (int8_t)rs2[k]
++        // rd is read-modify-write: it is both a source and a destination.
++        0x02: decode FUNCT3 {
++            format ROp {
++                0x0: dotp8({{
++                    int64_t acc = Rd_sd;
++                    for (int k = 0; k < 8; ++k) {
++                        int8_t x = (int8_t)(Rs1_ud >> (k * 8));
++                        int8_t y = (int8_t)(Rs2_ud >> (k * 8));
++                        acc += (int64_t)x * (int64_t)y;
++                    }
++                    Rd_sd = acc;
++                }}, SimdMultAccOp);
+             }
+         }
+\end{lstlisting}
+语义块先读出 \texttt{Rd\_sd} 再写回 \texttt{Rd\_sd}，已核查生成文件 \texttt{gem5/build/\allowbreak RISCV/arch/\allowbreak riscv/generated/\allowbreak decoder-ns.cc.inc} 第 15108--15125 行的 \texttt{Dotp8::Dotp8} 构造函数，确认 \texttt{RD} 同时被注册为源寄存器（\texttt{setSrcRegIdx}）与目的寄存器（\texttt{setDestRegIdx}），保证了 O3 重命名阶段的 RAW 真数据依赖追踪。执行 \texttt{scons build/RISCV/gem5.opt -j8} 增量编译成功完成。
+
+\section{任务四：软件内联实现、别名对照与机器码验证}
+\subsection{任务 4a：\texorpdfstring{\texttt{DOTP8\_ACC == 9}}{DOTP8\_ACC == 9} 源码实现}
+在 \texttt{bench/src/qnn.c} 第 70--87 行采用指针比较驱动循环（利用 $784$ 与 $128$ 均为 8 的整数倍特性省去尾部余项判断），并通过 \texttt{make dotp8my} 与 \texttt{make dotp8} 编译全部 6 个扩展变体：
+\begin{lstlisting}[language=C]
+#elif DOTP8_ACC == 9
+__attribute__((noinline)) int32_t dot_i8(const int8_t *a, const int8_t *b,
+                                         int n) {
+  const i64_a *pa = (const i64_a *)a;
+  const i64_a *pb = (const i64_a *)b;
+  const i64_a *end = pa + n / 8;
+  int64_t acc = 0;
+  while (pa < end) {
+    DOTP8(acc, *pa++, *pb++);
+  }
+  return (int32_t)acc;
+}
+\end{lstlisting}
+
+\subsection{任务 4b：严格别名规则（\texorpdfstring{\texttt{may\_alias}}{may\_alias}）对照实验}
+\begin{enumerate}\setcounter{enumi}{3}
+  \item \textbf{（必答）\texttt{diff} 命令实际输出}：保留与临时删除 \texttt{\_\_attribute\_\_((may\_alias))} 分别编译 \texttt{qnn\_dotp8my} 并导出反汇编后执行对比，实际输出如下（\texttt{results/task4b\_diff.txt} 为空）：
+\begin{lstlisting}[language=bash]
+$ diff -u results/task4b_with.txt results/task4b_without.txt
+(无任何差异输出，退出码为 0，文件长度 0 B)
+\end{lstlisting}
+  两种编译方式生成的循环体及全部指令序列\textbf{没有任何差异（逐字节相同）}；
+  \item \textbf{（必答）观测结果成因解释}：严格别名规则允许编译器假设不同类型指针指向互不重叠的内存，从而在存在内存写操作（store）时跨类型重排读写或复用旧寄存器值。然而观察 \texttt{dot\_i8} 内部：\texttt{while} 循环中仅对 \texttt{pa} 和 \texttt{pb} 进行只读加载（load），\textbf{不存在任何向内存写回的 store 指令}；既然没有写后读重排机会，编译器便无法利用“指针不重叠”的假设改变指令生成，同时源码已显式解引用 \texttt{const int64\_t *}，GCC 仍直接发射 64 位 \texttt{ld}（验证完毕后已恢复 \texttt{may\_alias}）；
+  \item \textbf{若加入写语句 \texttt{a[i] = 0;} 的预期变化}：结论将会改变。若循环内存在通过 \texttt{int8\_t *} 指针的写入 \texttt{a[i] = 0;} 且未加 \texttt{may\_alias}，GCC 有权依据 C11 6.5p7 假设该 1 字节写与 8 字节读 \texttt{*pa} 不指向同一地址，进而把 64 位 \texttt{ld} 提前或直接消除重读，读到被写零前的陈旧值从而引发静默算错。此时 \texttt{may\_alias} 的作用主要是\textbf{保障语义正确性}（而非提升性能）。
+\end{enumerate}
+
+\subsection{任务 4c：原始汇编与 \texorpdfstring{\texttt{0x00c6870b}}{0x00c6870b} 机器码逐字段解析}
+\texttt{qnn\_dotp8my} 中 \texttt{dot\_i8} 的原始十六进制及反汇编输出（\texttt{results/task4c\_raw\_asm.txt}）如下：
+\begin{lstlisting}
+0000000000010a80 <dot_i8>:
+   10a80: 41f6579b  sraiw a5,a2,0x1f
+   10a84: 01d7d79b  srliw a5,a5,0x1d
+   10a88: 9fb1      addw  a5,a5,a2
+   10a8a: 4037d79b  sraiw a5,a5,0x3
+   10a8e: 078e      slli  a5,a5,0x3
+   10a90: 97aa      add   a5,a5,a0
+   10a92: 06f57763  bgeu  a0,a5,10b00 <dot_i8+0x80>
+   10a96: 4701      li    a4,0            # acc = a4 = 0
+   10a98..10abc:    10 条 4B nop (对齐 0x10ac0)
+   10ac0: 0521      addi  a0,a0,8         # [2 B] pa++
+   10ac2: 05a1      addi  a1,a1,8         # [2 B] pb++
+   10ac4: ff853683  ld    a3,-8(a0)       # [4 B] va -> a3 (%1)
+   10ac8: ff85b603  ld    a2,-8(a1)       # [4 B] vb -> a2 (%2)
+   10acc: 00c6870b  .insn 4, 0x00c6870b   # [4 B] dotp8 a4, a3, a2
+   10ad0: fef568e3  bltu  a0,a5,10ac0     # [4 B] while (pa < end)
+   10ad4: 0007051b  sext.w a0,a4          # 返回 (int32_t)acc
+   10ad8: 8082      ret
+\end{lstlisting}
+
+\begin{enumerate}\setcounter{enumi}{6}
+  \item \textbf{机器码 \texttt{0x00c6870b} 的 6 字段拆解}：将其写为 32 位二进制 \texttt{0000000\_\allowbreak 01100\_\allowbreak 01101\_\allowbreak 000\_\allowbreak 01110\_\allowbreak 0001011}$_2$，拆解结果见表~\ref{tab:insn_decode}：
+  \begin{table}[H]
+  \centering\small
+  \caption{机器码 \texttt{0x00c6870b} 的 R 型指令位域逐位拆解}
+  \label{tab:insn_decode}
+  \resizebox{\linewidth}{!}{
+  \begin{tabular}{cccccc}
+  \toprule
+  位域区间 & 字段名 & 二进制值 & 数值 & 寄存器 / 编码含义 & 对应任务定义 \\
+  \midrule
+  \texttt{[31:25]} & \texttt{funct7} & \texttt{0000000} & \texttt{0} & 功能子码 7 位 & \texttt{funct7 = 0} \\
+  \texttt{[24:20]} & \texttt{rs2}    & \texttt{01100}   & \texttt{12} & 通用寄存器 \texttt{x12 (a2)} & 第二源操作数 \texttt{\%2 (vb)} \\
+  \texttt{[19:15]} & \texttt{rs1}    & \texttt{01101}   & \texttt{13} & 通用寄存器 \texttt{x13 (a3)} & 第一源操作数 \texttt{\%1 (va)} \\
+  \texttt{[14:12]} & \texttt{funct3} & \texttt{000}     & \texttt{0} & 功能子码 3 位 & \texttt{funct3 = 0} \\
+  \texttt{[11:7]}  & \texttt{rd}     & \texttt{01110}   & \texttt{14} & 通用寄存器 \texttt{x14 (a4)} & 累加目的/源 \texttt{\%0 (acc)} \\
+  \texttt{[6:0]}   & \texttt{opcode} & \texttt{0001011} & \texttt{0x0b} & \texttt{custom-0}（\texttt{OPCODE5=0x02}） & 自定义指令主码 \\
+  \bottomrule
+  \end{tabular}}
+  \end{table}
+  \item \textbf{寄存器分配对照确认}：观察 \texttt{dot\_i8} 上下文，\texttt{10a96: li a4, 0} 与 \texttt{10ad4: sext.w a0, a4} 证实累加器 \texttt{\%0 (acc)} 分配给 \texttt{a4}（与 \texttt{rd=14} 一致）；\texttt{10ac4: ld a3, -8(a0)} 证实 \texttt{\%1 (va)} 分配给 \texttt{a3}（与 \texttt{rs1=13} 一致）；\texttt{10ac8: ld a2, -8(a1)} 证实 \texttt{\%2 (vb)} 分配给 \texttt{a2}（与 \texttt{rs2=12} 一致），三者一一对应；
+  \item \textbf{为何 \texttt{objdump} 显示为 \texttt{.insn} 原始十六进制}：对照工具链四环节，我们通过 \texttt{.insn} 绕过了汇编器助记符编码限制，又通过 \texttt{decoder.isa} 实现了 gem5 模拟器译码，但尚未修改 GNU Binutils 反汇编器（如 \texttt{riscv-opc.c} 指令表），因而 \texttt{objdump} 缺少对应的助记符反查项而只能将其打印为原始编码。
+\end{enumerate}
+
+\section{任务五：全版本功能正确性验收}
+在 \texttt{--cpu atomic --options "8 2799"} 下验证全部 7 个可执行文件并核查 MD5 哈希，\texttt{results/task5\_checksum.txt} 与 \texttt{results/task5\_md5.txt} 原始完整输出如下：
+\begin{lstlisting}[language=bash]
+=== qnn ===
+qnn samples=8 seed=0x00000aef checksum=0x55357a77
+class histogram: 0 1 0 2 1 0 0 0 0 4
+=== qnn_dotp8my ===
+qnn samples=8 seed=0x00000aef checksum=0x55357a77
+class histogram: 0 1 0 2 1 0 0 0 0 4
+=== qnn_dotp8 ===
+qnn samples=8 seed=0x00000aef checksum=0x55357a77
+class histogram: 0 1 0 2 1 0 0 0 0 4
+=== qnn_dotp8u4 ===
+qnn samples=8 seed=0x00000aef checksum=0x55357a77
+class histogram: 0 1 0 2 1 0 0 0 0 4
+=== qnn_dotp8x2 ===
+qnn samples=8 seed=0x00000aef checksum=0x55357a77
+class histogram: 0 1 0 2 1 0 0 0 0 4
+=== qnn_dotp8x4 ===
+qnn samples=8 seed=0x00000aef checksum=0x55357a77
+class histogram: 0 1 0 2 1 0 0 0 0 4
+=== qnn_dotp8x4c ===
+qnn samples=8 seed=0x00000aef checksum=0x55357a77
+class histogram: 0 1 0 2 1 0 0 0 0 4
+
+d21731525914db3f761429cf94934e79 bench/bin/riscv/qnn
+78e4ab24343f0f44ab143a661b2a800e bench/bin/riscv/qnn_dotp8my
+\end{lstlisting}
+全部 7 个版本的校验和 \texttt{0x55357a77} 与分类直方图 \texttt{0 1 0 2 1 0 0 0 0 4} 完全逐位一致；基线 \texttt{qnn} 的 MD5 保持原始摘要不变，而 \texttt{qnn\_dotp8my} 摘要不同，功能正确性验收全部通过。
+
+\section{任务六：性能测量与三组单变量对照分析}
+\subsection{任务 6a：O3 默认延迟主表与指令-性能关系}
+在 \texttt{--cpu o3 --dotp8-lat 3 --bench-args "8 2799"} 下完成全部 7 个版本的扫描，精确原始 CSV 统计汇总如表~\ref{tab:main_o3} 与图~\ref{fig:main_variants}：
+
+\begin{table}[H]
+\centering
+\caption{任务 6a：全部 7 个 QNN 版本在 O3（\texttt{dotp8-lat=3}）下的实测性能主表}
+\label{tab:main_o3}
+\resizebox{\textwidth}{!}{
+\begin{tabular}{lrrrrrrrrrr}
+\toprule
+版本 & \texttt{insts} & \texttt{cycles} & 加速比 & \texttt{ipc} & \texttt{l1d\_misses} & \texttt{l1d\_mshr\_misses} & \texttt{rob\_full} & \texttt{iq\_full} & \texttt{lq\_full} & \texttt{fetch\_lines} (\texttt{icache\_stall}) \\
+\midrule
+\texttt{qnn}          & 5,800,766 & 1,102,090 & 1.000$\times$ & 5.263 & 202,290 & 12,828 & 0 & 67,144 & 212,524 & 4,546 (9,522) \\
+\texttt{qnn\_dotp8my} & 720,270   & 367,109   & 3.002$\times$ & 1.962 & 74,814  & 12,828 & 0 & 31,925 & 188,812 & 4,558 (9,555) \\
+\texttt{qnn\_dotp8}   & 821,902   & 373,879   & 2.948$\times$ & 2.198 & 77,459  & 12,828 & 0 & 33,515 & 159,266 & 4,553 (9,540) \\
+\texttt{qnn\_dotp8u4} & 562,078   & 357,561   & 3.082$\times$ & 1.572 & 79,412  & 12,828 & 0 & 31,971 & 159,752 & 63,042 (127,015) \\
+\texttt{qnn\_dotp8x2} & 681,598   & 251,779   & 4.377$\times$ & 2.707 & 96,687  & 12,828 & 0 & 31,957 & 64,736  & 7,842 (16,096) \\
+\texttt{qnn\_dotp8x4} & 574,686   & 285,603   & 3.859$\times$ & 2.012 & 95,875  & 12,828 & 0 & 31,971 & 59      & 60,334 (121,034) \\
+\texttt{qnn\_dotp8x4c}& 518,350   & 239,322   & 4.605$\times$ & 2.166 & 96,989  & 12,832 & 0 & 31,909 & 83,549  & 6,794 (14,035) \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.95\textwidth]{fig1_main_variants.png}
+  \caption{全部 7 个版本在 \texttt{dotp8-lat=3} 下的周期、指令数、加速比与 IPC 对比}
+  \label{fig:main_variants}
+\end{figure}
+
+\begin{enumerate}
+  \item \textbf{实测与预测 \texttt{insts} 对照核查}：任务 1c 事前预测 \texttt{qnn\_dotp8} 总指令数为 $820{,}798$，实测为 $821{,}902$，两者精确相差 $+1{,}104$ 条（$+0.134\%$）。经逐条核对反汇编：基线 \texttt{qnn} 在每次 \texttt{dot\_i8} 调用中顺序执行 4 条序言 + 14 条对齐 \texttt{nop} + 1 条 \texttt{ret}，共计 19 条非循环指令；而 \texttt{qnn\_dotp8} 顺序执行 8 条序言 + 10 条对齐 \texttt{nop} + 2 条尾声（\texttt{sext.w, ret}），共计 20 条非循环指令。恰好多出 $1$ 条非循环指令 $\times 1{,}104$ 次调用 $= +1{,}104$ 条，实现零误差对账。同时自主指针版 \texttt{qnn\_dotp8my} 内循环仅 6 条指令，比 \texttt{qnn\_dotp8} 再省 1 条循环更新指令（共 $720{,}270$ 条，周期快 $1.81\%$ 至 $367{,}109$）；
+  \item \textbf{（必答）指令比、加速比与 IPC 下降的定量解析}：\texttt{qnn\_dotp8} 相对基线的指令缩减倍数为 $\text{InstRatio} = 5{,}800{,}766 / 821{,}902 = \mathbf{7.058\times}$，但执行周期加速比仅为 $\text{Speedup} = 1{,}102{,}090 / 373{,}879 = \mathbf{2.948\times}$，完全满足恒等式：
+  \[
+    \text{Speedup} = \text{InstRatio} \times \frac{\text{IPC}_{\text{new}}}{\text{IPC}_{\text{old}}} = 7.0577 \times \frac{2.198310}{5.263423} = \mathbf{2.9477\times}
+  \]
+  物理上，基线 \texttt{qnn} 之所以能达到 $5.263$ 的高 IPC，是因为 8 发射乱序核把大批相互独立的低工作量标量指令（\texttt{lb, addi, mulw}）并行填满发射槽；引入 \texttt{dotp8} 后单条指令承载 8 倍乘加工作量，且相邻迭代的 \texttt{dotp8} 被 3 周期读-改-写依赖链串行化，因此 \texttt{ipc} 降至 $2.198$ 完全不代表性能变差，而是单指令语义密度跃升与循环依赖暴露共同作用的结果；
+  \item \textbf{真实 L2 访存流量 \texttt{l1d\_mshr\_misses} 分析}：由表~\ref{tab:main_o3} 可见，全部 7 个版本的 \texttt{l1d\_mshr\_misses} 几乎完全不变（前 6 个同为 $12{,}828$ 次，仅 \texttt{qnn\_dotp8x4c} 微升 4 次至 $12{,}832$ 次）。这表明 \texttt{dotp8} 显著减少了计算与取址指令及流水线发射/重命名开销，但完全没有改变需要从 L2 取入 L1D 的权重与向量缓存行总量（约 $821\text{ KiB}$）；
+  \item \textbf{\texttt{rob\_full\_events = 0} 的瓶颈定位含义}：结合实验四判定原则，所有版本 \texttt{rob\_full\_events} 均为 $0$，说明 192 项 ROB 在各变体下均未最先耗尽：前端取指停顿（\texttt{u4/x4}）或单累加器依赖引起的加载队列饱和（\texttt{lq\_full\_events} 高达 15.9 万--21.3 万）率先阻塞了发射/提交进度，使 ROB 尚有余量，而这与实验四后期将 LQ、IQ 扩充到 64/128 后由 ROB 成为最先触顶瓶颈的情形形成鲜明对比。
+\end{enumerate}
+
+\subsection{任务 6b：循环携带依赖对照与执行延迟敏感性扫描}
+首先聚焦\textbf{第一组严格单变量对照}（\texttt{qnn\_dotp8u4} vs \texttt{qnn\_dotp8x4}）：两者均采用 $4\times$ 展开，循环体均占 66 字节且访存序列完全一致，\textbf{唯一控制变量为累加器个数（1 个 vs 4 个）}。随后对 \texttt{qnn\_dotp8}、\texttt{qnn\_dotp8x2} 与 \texttt{qnn\_dotp8x4c} 进行 \texttt{dotp8-lat = 1, 2, 3, 4, 6, 8} 扫描，结果汇总于表~\ref{tab:lat_sweep} 与图~\ref{fig:dep_lat}。
+
+\begin{table}[H]
+\centering
+\caption{任务 6b：不同累加器数量变体在 \texttt{dotp8-lat = 1..8} 下的周期、IPC 与相对基线加速比}
+\label{tab:lat_sweep}
+\resizebox{\textwidth}{!}{
+\begin{tabular}{crrrrrrrrr}
+\toprule
+ & \multicolumn{3}{c}{\texttt{qnn\_dotp8} (1 累加器)} & \multicolumn{3}{c}{\texttt{qnn\_dotp8x2} (2 累加器)} & \multicolumn{3}{c}{\texttt{qnn\_dotp8x4c} (4 累加器紧凑)} \\
+\cmidrule(lr){2-4} \cmidrule(lr){5-7} \cmidrule(lr){8-10}
+\texttt{dotp8-lat} & \texttt{cycles} & \texttt{ipc} & 加速比 & \texttt{cycles} & \texttt{ipc} & 加速比 & \texttt{cycles} & \texttt{ipc} & 加速比 \\
+\midrule
+1 & 241,560 & 3.402 & 4.562$\times$ & 248,714 & 2.740 & 4.431$\times$ & 239,107 & 2.168 & 4.609$\times$ \\
+2 & 271,530 & 3.027 & 4.059$\times$ & 246,923 & 2.760 & 4.463$\times$ & 239,842 & 2.161 & 4.595$\times$ \\
+3 & 373,879 & 2.198 & 2.948$\times$ & 251,779 & 2.707 & 4.377$\times$ & 239,322 & 2.166 & 4.605$\times$ \\
+4 & 470,252 & 1.748 & 2.344$\times$ & 276,491 & 2.465 & 3.986$\times$ & 245,889 & 2.108 & 4.482$\times$ \\
+6 & 667,103 & 1.232 & 1.652$\times$ & 360,869 & 1.889 & 3.054$\times$ & 258,924 & 2.002 & 4.256$\times$ \\
+8 & 865,659 & 0.949 & 1.273$\times$ & 466,961 & 1.460 & 2.360$\times$ & 279,208 & 1.857 & 3.947$\times$ \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.95\textwidth]{fig2_dep_and_lat_sweep.png}
+  \caption{单累加器依赖链、4$\times$ 展开控制组对比及 \texttt{dotp8-lat} 敏感性曲线}
+  \label{fig:dep_lat}
+\end{figure}
+
+\begin{enumerate}\setcounter{enumi}{4}
+  \item \textbf{（必答）\texttt{qnn\_dotp8u4} 与 \texttt{qnn\_dotp8x4} 实测对照}：\texttt{qnn\_dotp8u4} 的 \texttt{insts = 562,078}、\texttt{cycles = 357,561}；\texttt{qnn\_dotp8x4} 的 \texttt{insts = 574,686}、\texttt{cycles = 285,603}。指令数更少（少 2.19\%）的 \texttt{u4} 反而慢了 $25.20\%$（即拆链后 \texttt{x4} 周期数减少了 \textbf{20.12\%}）。本组对照控制的唯一变量是\textbf{独立累加器个数}（\texttt{u4} 将 4 路 \texttt{DOTP8} 汇入单寄存器 \texttt{a0}，而 \texttt{x4} 分散到 \texttt{a0..a3}），直接证明决定性能差异的是依赖链长度而非指令条数；
+  \item \textbf{（必答）手工推导 \texttt{qnn\_dotp8}（\texttt{lat=3}）循环携带依赖下界}：
+  \begin{itemize}
+    \item ROI 内 \texttt{dot\_i8} 总调用次数 $= (128 + 10) \times 8 = 138 \times 8 = 1{,}104$ 次；
+    \item 单样本循环迭代次数 $= 128 \times (784 / 8) + 10 \times (128 / 8) = 128 \times 98 + 10 \times 16 = 12{,}544 + 160 = 12{,}704$ 次；8 样本总迭代次数 $= 12{,}704 \times 8 = \mathbf{101{,}632\text{ 次}}$；
+    \item 理论周期下界 $= 101{,}632 \times 3 = \mathbf{304{,}896\text{ 周期}}$；
+  \end{itemize}
+  \item \textbf{下界占比与乱序窗口极限}：$304{,}896 / 373{,}879 = \mathbf{81.55\%}$。由于每条 \texttt{dotp8} 通过 \texttt{Rd\_sd} 形成了跨迭代的真数据相关（RAW），第 $i+1$ 轮必须物理等待第 $i$ 轮写回完成才能唤醒发射；乱序核即使拥有 192 项 ROB 与 64 项 IQ，也不能突破程序真数据依赖的因果串行边界；
+  \item \textbf{内部一致性自检与延迟敏感度分析}：核对表~\ref{tab:lat_sweep} 与表~\ref{tab:main_o3} 在 \texttt{dotp8-lat = 3} 处的周期数，\texttt{qnn\_dotp8}（\texttt{373,879}）、\texttt{qnn\_dotp8x2}（\texttt{251,779}）与 \texttt{qnn\_dotp8x4c}（\texttt{239,322}）均\textbf{逐位完全相同}。各版本延迟敏感度（$\text{cycles}(\text{lat}=8) / \text{cycles}(\text{lat}=1)$）分别为：\texttt{qnn\_dotp8} 达 $865{,}659 / 241{,}560 = \mathbf{3.584\times}$，\texttt{qnn\_dotp8x2} 降至 $466{,}961 / 248{,}714 = \mathbf{1.878\times}$，\texttt{qnn\_dotp8x4c} 仅 $279{,}208 / 239{,}107 = \mathbf{1.168\times}$。拥有 $K$ 条独立累加器链时，只要并发路数覆盖硬件执行延迟，单条指令延迟便能被彼此交叉填充隐藏；
+  \item \textbf{（必答）\texttt{lat = 1} 下的对比与一句话总结}：在 \texttt{lat = 1} 时三个版本的周期数分别为 $241{,}560$、$248{,}714$ 与 $239{,}107$，最大差距仅 $4.02\%$；其中 \texttt{qnn\_dotp8x2}（$248{,}714$）甚至略慢于单链 \texttt{qnn\_dotp8}（$241{,}560$，慢 $+2.96\%$），这是因为 1 拍延迟下依赖链总长仅 $101{,}632$ 拍已退居非关键路径，\texttt{x2} 更大的取指块消耗（$7{,}842$ vs $4{,}546$ 行，多耗 $6{,}554$ 拍 \texttt{icache\_stall\_cycles}）和双累加器尾声规约成为主因。\textbf{一句话总结：软件拆分累加器的本质价值在于用循环级并行掩盖硬件多周期执行延迟，硬件延迟越小其额外收益越有限、延迟越大则其容忍能力越关键}；
+  \item \textbf{（必答）\texttt{lat = 1} 的物理含义与偏差量化}：在 2 GHz（$0.5$ ns 时钟周期）主频下，在一个周期内完成 8 路 $8\times 8$ 有符号乘法阵列、3 层压缩加法树及 64 位最终累加极不现实，通常需拆分为 2--4 级流水线。若直接以 \texttt{dotp8-lat = 1} 作为最终加速比汇报，不仅掩盖了关键路径时序收敛与流水线深度的物理代价，还会使单累加器版本相比合理的 \texttt{lat=3}（$373{,}879$ 周期，$2.948\times$）产生高达 $\mathbf{54.78\%}$ 的评估偏差（高估至 $241{,}560$ 周期、$4.562\times$）。
+\end{enumerate}
+
+\subsection{任务 6c：64 字节取指块边界与循环尺寸分析}
+比较\textbf{第二组严格单变量对照}（\texttt{qnn\_dotp8x4} vs \texttt{qnn\_dotp8x4c}）：两者均为 4 累加器、$4\times$ 展开、访存完全相同，唯一差别在于指针比较取代数组索引计数。直接对比两者的 \texttt{dot\_i8} 核心反汇编（\texttt{results/task6c\_disasm.txt}）：
+\begin{lstlisting}
+# qnn_dotp8x4 主循环 (17 条指令, 0x10ac0..0x10afe+4 = 66 B)
+   10ac0: 00073803  ld   a6,0(a4)     ... (至 10aec 共 4 组 ld + ld + dotp8)
+   10af0: 0078881b  addiw a6,a7,7     # [4 B] 索引比较加数
+   10af4: 02070713  addi  a4,a4,32    # [4 B]
+   10af8: 2891      addiw a7,a7,4     # [2 B] 索引递增
+   10afa: 02078793  addi  a5,a5,32    # [4 B]
+   10afe: fc5841e3  blt   a6,t0,10ac0 # [4 B] 处于 [0x10afe, 0x10b02), 跨越 0x10b00!
+
+# qnn_dotp8x4c 主循环 (15 条指令, 0x10ac0..0x10af8+4 = 60 B)
+   10ac0: 0007be03  ld   t3,0(a5)     ... (至 10aec 共 4 组 ld + ld + dotp8)
+   10af0: 02078793  addi  a5,a5,32    # [4 B] 仅指针步进
+   10af4: 02070713  addi  a4,a4,32    # [4 B]
+   10af8: fde7e4e3  bltu  a5,t5,10ac0 # [4 B] 结束于 0x10afc <= 0x10b00, 严格单块内!
+\end{lstlisting}
+
+\begin{enumerate}\setcounter{enumi}{10}
+  \item \textbf{循环体字节数与入口对齐核查}：两个版本的主循环入口均位于 \texttt{0x10ac0}（\texttt{0x10ac0 mod 64 == 0}，均严格满足 64 字节对齐）。\texttt{qnn\_dotp8x4} 主循环总大小 $= \texttt{0x10afe} + 4 - \texttt{0x10ac0} = \texttt{0x42} = \mathbf{66\text{ B}}$；\texttt{qnn\_dotp8x4c} 主循环总大小 $= \texttt{0x10af8} + 4 - \texttt{0x10ac0} = \texttt{0x3c} = \mathbf{60\text{ B}}$；
+  \item \textbf{（必答）跨界指令定位与 64 B 取指边界示意图}：在 66 B 的 \texttt{qnn\_dotp8x4} 中，最后一条 4 字节回边分支指令 \texttt{10afe: blt a6, t0, 10ac0} 跨越了 \texttt{0x10b00}（高 2 字节落入下一个 64 B 取指块 \texttt{[0x10b00, 0x10b40)}）。跨界示意图如下并结合图~\ref{fig:fetch_boundary} 量化展示：
+\begin{lstlisting}[basicstyle=\ttfamily\scriptsize,breaklines=false]
+        |<---------- 取指块 0 (64 B: 0x10ac0..0x10aff) ---------->| |<- 取指块 1 ->|
+0x10ac0 | 62 B: 4*(ld,ld,dotp8)+addiw+addi+addiw+addi + blt前2B  | | blt后2B      |
+        +--------------------------------------------------------+ +--------------+
+                                                        0x10afe ^   0x10b00
+\end{lstlisting}
+  \item \textbf{跨行开销并排对比与缩减倍数}：对比表~\ref{tab:main_o3} 中 \texttt{x4} 与 \texttt{x4c}：
+  \begin{itemize}
+    \item \texttt{insts}：$574{,}686 \to 518{,}350$（减少 \textbf{9.80\%}）；
+    \item \texttt{cycles}：$285{,}603 \to 239{,}322$（减少 \textbf{16.20\%}）；
+    \item \texttt{fetch\_cache\_lines}：$60{,}334 \to 6{,}794$（缩减 \textbf{8.88$\times$}）；
+    \item \texttt{icache\_stall\_cycles}：$121{,}034 \to 14{,}035$（缩减 \textbf{8.62$\times$}，减少 $106{,}999$ 拍前端停顿）；
+  \end{itemize}
+  \item \textbf{（必答）与任务 6a 第 2 问反转趋势的微架构解释}：在 6a 中被砍掉的大批标量指令原本在 8 发射超标量核上并行隐藏，且 \texttt{dotp8} 暴露出 3 拍长依赖链，导致指令数狂减 85.83\% 却只带来 66.08\% 周期下降；而在本任务中，虽然只删掉了区区 3 条循环索引指令（指令数仅降 9.80\%），却恰好跨越了一个\textbf{非连续的硬件微架构悬崖（64 B 取指块边界）}：让每次循环少取整整一个 I-Cache 块、省下 10.7 万拍取指停顿，从而获得了高于指令减幅的 16.20\% 周期收益；
+  \item \textbf{（必答）\texttt{lq\_full\_events} 矛盾变化与瓶颈转移启示}：\texttt{x4} 的 \texttt{lq\_full\_events} 仅为 $59$，而更快运行的 \texttt{x4c} 却暴涨至 $83{,}549$。原因在于：\texttt{x4} 的瓶颈位于\textbf{前端 64 B 跨界取指停顿}（占总时间 42.38\%），上游供指严重挨饿导致后端 Load Queue 从来填不满；当 \texttt{x4c} 解除了前端限制后，取指带宽瞬间恢复，指令汹涌灌入后端并在等待 L1D 缺失时迅速把 32 项 Load Queue 塞满，于是\textbf{瓶颈转移到了后端 LQ}。这说明：\textbf{某项资源 B 的 \texttt{FullEvents} 接近 0，绝对不能直接证明该资源容量充足——很可能是上游瓶颈 A 正在饿死 B}。
+\end{enumerate}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.95\textwidth]{fig3_fetch_boundary_64B.png}
+  \caption{64 字节 I-Cache 取指块边界布局与跨行惩罚及 LQ 瓶颈暴露}
+  \label{fig:fetch_boundary}
+\end{figure}
+
+\section{任务七：综合评估与软硬件协同设计建议}
+\subsection{问题 1：\texttt{dotp8} 指令综合收益评估}
+结合表~\ref{tab:main_o3} 与任务 6 实测数据填表~\ref{tab:task7_p1}：
+\begin{table}[H]
+\centering
+\caption{任务 7 问题 1：\texttt{dotp8} 指令综合收益定量评估}
+\label{tab:task7_p1}
+\resizebox{\textwidth}{!}{
+\begin{tabular}{>{\raggedright\arraybackslash}p{4.1cm}>{\raggedright\arraybackslash}p{5.7cm}>{\raggedright\arraybackslash}p{6.2cm}}
+\toprule
+评估维度 & 实测数值 & 数据依据（表格与列名） \\
+\midrule
+指令数缩减为基线的几分之一 & 单累加器 \texttt{qnn\_dotp8} 为 $1/7.058$（14.17\%）；最优 \texttt{qnn\_dotp8x4c} 为 $1/11.191$（8.94\%） & 表~\ref{tab:main_o3} \texttt{insts} 列（$5{,}800{,}766 \to 821{,}902 / 518{,}350$） \\
+周期数缩减为基线的几分之一（\texttt{lat=3}） & 单累加器 \texttt{qnn\_dotp8} 为 $1/2.948$（33.92\%，$2.948\times$）；最优 \texttt{x4c} 为 $1/4.605$（21.72\%，$4.605\times$） & 表~\ref{tab:main_o3} \texttt{cycles} 列（$1{,}102{,}090 \to 373{,}879 / 239{,}322$） \\
+指令比与加速比差额的来源 & \texttt{qnn\_dotp8} 指令比 $7.058\times$ vs 加速比 $2.948\times$，源自 \texttt{ipc} 从 $5.263$ 降至 $2.198$（单链依赖 $304{,}896$ 拍占 81.55\%）；最优 \texttt{x4c} 仍受 \texttt{ipc} 降至 $2.166$ 制约（LQ 满阻塞与访存） & 表~\ref{tab:main_o3} \texttt{ipc}、\texttt{lq\_full}、\texttt{l1d\_mshr\_misses} 列及任务 6b \\
+发往 L2 的真实访存次数变化 & $12{,}828 \to 12{,}828$--$12{,}832$（仅 $+0.03\%$，基本恒定） & 表~\ref{tab:main_o3} \texttt{l1d\_mshr\_misses} 列 \\
+相同硬件下最优与最差软件版本差距 & \texttt{lat=3} 下 \texttt{x4c} 比 \texttt{dotp8} 快 $1.562\times$（$-35.99\%$）；\texttt{lat=6} 下拉大至 $667{,}103 / 258{,}924 = 2.576\times$ & 表~\ref{tab:main_o3} 与表~\ref{tab:lat_sweep} \texttt{cycles} 列 \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\subsection{问题 2：执行延迟与软件实现的协同权衡}
+整理表~\ref{tab:lat_sweep} 核心截面数据如表~\ref{tab:task7_p2} 与图~\ref{fig:codesign_traffic}(a)：
+\begin{table}[H]
+\centering\small
+\caption{任务 7 问题 2：关键延迟点周期表现与从 3 放宽至 6 周期的性能损失}
+\label{tab:task7_p2}
+\begin{tabular}{lrrrr}
+\toprule
+软件版本 & \texttt{lat=1} & \texttt{lat=3} & \texttt{lat=6} & 从 3 增至 6 的周期损失 \\
+\midrule
+\texttt{qnn\_dotp8}（1 累加器） & 241,560 & 373,879 & 667,103 & $+293{,}224$（$+78.43\%$） \\
+\texttt{qnn\_dotp8x2}             & 248,714 & 251,779 & 360,869 & $+109{,}090$（$+43.33\%$） \\
+\texttt{qnn\_dotp8x4c}            & 239,107 & 239,322 & 258,924 & $+19{,}602$（$+8.19\%$） \\
+\bottomrule
+\end{tabular}
+\end{table}
+\begin{enumerate}
+  \item \textbf{面向 4 累加器紧凑版是否需硬压延迟至 3 拍}：若软件侧统一采用 \texttt{qnn\_dotp8x4c}，则没有必要强求硬件花费高代价把延迟从 6 拍压至 3 拍——周期数仅多 8.19\%（$258{,}924$ vs $239{,}322$），加速比依然高达 $4.256\times$。省下的流水级与旁路面积预算应当投入到更紧缺的资源上：\textbf{扩充 Load Queue 容量（缓解 8.35 万次 \texttt{lq\_full}）、提高 L1D MSHR/读端口带宽，或直接转向 DMA 数据搬运引擎}；
+  \item \textbf{若硬件 \texttt{lat=6} 而软件仅用单累加器的决策风险}：此时单累加器 \texttt{qnn\_dotp8} 执行周期高达 $667{,}103$，相对基线（$1{,}102{,}090$）仅获 \textbf{1.652$\times$} 加速，远远落后于 \texttt{qnn\_dotp8x4c} 在同一硬件上实现的 \textbf{4.256$\times$}！如果在架构评估阶段拿未拆依赖的朴素软件代码去做基准评测，就会严重低估硬件指令潜力，导致原本极具价值的新指令扩展被管理层错误否决；
+  \item \textbf{（必答）软硬件协同核心结论}：\\
+  本次实验用精确的硅前数据证明：自定义指令微架构性能并非“仅靠硬件单方面堆砌低延迟即可兑现”，而是指令语义、编译器循环形态与核内并发资源紧密耦合的系统工程。面对同一套 \texttt{dotp8-lat = 6} 硬件实现，只因软件侧采用 4 累加器加 64 B 紧凑循环（\texttt{qnn\_dotp8x4c}）而非朴素单累加器（\texttt{qnn\_dotp8}），周期即可从 $667{,}103$ 骤降至 $258{,}924$（相差 \textbf{2.576$\times$}），而延迟从 3 拍放宽到 6 拍在 \texttt{x4c} 上仅损失 \textbf{+8.19\%}（远低于单链的 \textbf{+78.43\%}）；因此最优协同策略是以极低成本的软件并行（多累加器+紧凑块对齐）换取对高硬件延迟的容忍度，并将宝贵的硬件功耗与面积留给真正卡脖子的访存子系统。
+\end{enumerate}
+
+\subsection{问题 3：当前瓶颈定位与向实验六演进}
+\begin{enumerate}\setcounter{enumi}{3}
+  \item \textbf{当前最快版本 \texttt{qnn\_dotp8x4c} 的主要瓶颈}：根据表~\ref{tab:main_o3}，\texttt{rob\_full\_events = 0}、\texttt{iq\_full\_events = 31,909}，而 \textbf{\texttt{lq\_full\_events} 高达 83,549 次}且伴随 \textbf{\texttt{l1d\_mshr\_misses = 12,832}}，同时 \texttt{rename\_block\_cycles = 18,602}（占 7.77\% 周期）。可见当前核心瓶颈已转移到\textbf{Load Queue 容量与 L1D $\to$ L2 缓存行缺失访存通道}；
+  \item \textbf{更宽自定义指令 \texttt{dotp16} 能否突破瓶颈}：在维持 \texttt{l1d\_mshr\_misses}（$\approx 12{,}832$）不变与通用 64 位寄存器加载模式下，单纯增加一条每拍算 16 字节的 \texttt{dotp16} \textbf{无法突破当前瓶颈}。因为 RV64 通用寄存器位宽只有 64 位，送入 16 字节操作数仍须消耗等量的 64 位 \texttt{ld} 指令占据 LQ 槽位，且等待完全相同的 $12{,}832$ 次 L1D 缺失延迟返回；
+  \item \textbf{（必答）面向实验六的关键硬件缺失能力}：\textbf{硬件必须具备绕过 CPU 通用寄存器堆与加载队列、通过直接内存访问（DMA）批量预取权重/激活数据并在片上专用存储与乘加阵列中自主流水执行的能力。}
+\end{enumerate}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.95\textwidth]{fig4_codesign_and_traffic.png}
+  \caption{任务 7 软硬件延迟容忍权衡与真实 L2 流量（\texttt{l1d\_mshr\_misses}）恒定性验证}
+  \label{fig:codesign_traffic}
+\end{figure}
+
+\section{四、思考题解答}
+\subsection*{思考题 1：验证实验四思考题第 6 题的预测（核内队列、MLP 与冲刷比）}
+\addcontentsline{toc}{subsection}{思考题 1：验证实验四思考题第 6 题的预测}
+将 \texttt{qnn\_dotp8} 对比基线 \texttt{qnn} 的表~\ref{tab:main_o3} 与完整 CSV 数据对照实验四第 6 题预测（见图~\ref{fig:lab4_q6}）：
+\begin{itemize}
+  \item \texttt{iq\_full\_events}：$67{,}144 \to 33{,}515$（下降 \textbf{50.08\%}，验证“显著下降”）；
+  \item \texttt{l1d\_mlp}：$15.769 \to 6.038$（下降 \textbf{61.71\%}，验证“显著下降”）；
+  \item \texttt{squash\_ratio}：$0.008051 \to 0.048946$（放大 \textbf{6.08$\times$}，验证“明显上升”）。
+\end{itemize}
+\begin{enumerate}
+  \item[(a)] \textbf{\texttt{l1d\_mlp} 下降并非访存并行度恶化}：拆分 $\text{l1d\_mlp} = \texttt{l1d\_misses} / \texttt{l1d\_mshr\_misses}$，分子 \texttt{l1d\_misses} 从 $202{,}290$ 骤降至 $77{,}459$（$-61.71\%$），分母 \texttt{l1d\_mshr\_misses} 则保持 $12{,}828 \to 12{,}828$ 完全不变！基线用 1 B \texttt{lb} 加载时同一个 64 B 缓存行缺失期间会叠加多条次级加载（虚高出 $15.77$ 次/MSHR），改用 8 B \texttt{ld} 后合并为单条宽加载，次级缺失骤减。事实上总执行周期缩小了 $2.95\times$、真实 L2 读取字节数不变，说明单位时间有效访存带宽反而提高了近 3 倍；
+  \item[(b)] \textbf{\texttt{squash\_ratio} 上升并非分支预测更易出错}：主表与 CSV 显示 \texttt{bp\_mispredicts} 在 \texttt{qnn}（$1{,}451$）与 \texttt{qnn\_dotp8}（$1{,}453$）之间基本恒定（仅外层非计算分支），且 \texttt{squashed\_insts} 实际还略微下降了 $13.86\%$（$46{,}703 \to 40{,}229$）；但因为分母 \texttt{insts} 从 $5{,}800{,}766$ 锐减 $7.058\times$ 至 $821{,}902$，两者相除使 \texttt{squash\_ratio} 被动放大 $0.8614 \times 7.0577 = \mathbf{6.080\times}$！与实验四任务 5 对照如表~\ref{tab:squash_contrast}：
+  \begin{table}[H]
+  \centering\footnotesize
+  \caption{思考题 1(b)：实验四任务 5 与实验五“误预测次数 vs 冲刷比”变化对照}
+  \label{tab:squash_contrast}
+  \begin{tabular}{>{\raggedright\arraybackslash}p{2.9cm}>{\raggedright\arraybackslash}p{3.8cm}>{\raggedright\arraybackslash}p{3.8cm}>{\raggedright\arraybackslash}p{4.1cm}}
+  \toprule
+  实验场景 & 保持不变的量 & 发生变化的量 & \texttt{squash\_ratio} 变化实质 \\
+  \midrule
+  实验四任务 5（\texttt{mode 0} 宽 $1\to 8$） & \texttt{bp\_miss\_rate} ($\approx 25\%$) 与分母 \texttt{insts} & 分子 \texttt{squashed\_insts}（$6.4\times$--$6.8\times$ 暴涨） & 宽度倍增导致每次错误路径作废指令激增 \\
+  实验五任务 6a（\texttt{qnn} $\to$ \texttt{dotp8}） & \texttt{bp\_mispredicts}（1451 vs 1453）与近似不变的误判路径 & 分母 \texttt{insts} 缩减 $7.06\times$（\texttt{squashed\_insts} $-13.9\%$） & 有效指令被压缩后，固定误判代价占比显露 \\
+  \bottomrule
+  \end{tabular}
+  \end{table}
+\end{enumerate}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.95\textwidth]{fig5_lab4_q6_verify.png}
+  \caption{思考题 1：实验四第 6 题三项预测指标在实验五中的分解验证}
+  \label{fig:lab4_q6}
+\end{figure}
+
+\subsection*{思考题 2：\texttt{decoder.isa} 的 \texttt{for} 循环硬件映射与硅片流片约束}
+\addcontentsline{toc}{subsection}{思考题 2：行为级循环与真实流片物理约束}
+任务 3 语义块中的 \texttt{for (k = 0..7)} 在真实硬件电路中并不是串行状态机循环，而是完全空间展开的组合/流水算术电路：\textbf{8 个并行的 $8\times 8$ 有符号 Booth/阵列乘法器、3 级压缩加法树以及 1 个 64 位末级累加器}。gem5 仅以“纯功能 C++ 循环 + 统一 \texttt{opLat}”建模了它的功能正确性与流水线总体响应延迟，却掩盖了真实流片时最棘手的多项物理约束。最典型的一项制约是\textbf{整数寄存器堆（PRF）读端口倍增开销}：标准 RISC-V R 型指令仅需读 2 个源寄存器（\texttt{rs1}, \texttt{rs2}），而带就地累加的 \texttt{dotp8 rd, rs1, rs2} 每条发射必须同时读取 \textbf{3 个整数寄存器（\texttt{rs1}, \texttt{rs2}, \texttt{rd}）}；若按默认 4 个 \texttt{SIMD\_Unit} 并行发射，整数物理寄存器堆就需额外交织多达 12 个仅用于单拍点积读取的高扇出读端口，直接推高面积、线延迟与动态功耗（这也是 ARM/RVV 等常见硬件将宽累加拆为双目的或绑定特定累加寄存器的重要工程考量）。
+
+\subsection*{思考题 3：单精度浮点数 \texttt{float} 下的结合律失效与编译器优化约束}
+\addcontentsline{toc}{subsection}{思考题 3：浮点结合律失效与编译器限制}
+若 \texttt{qnn} 改用 IEEE-754 单精度浮点数 \texttt{float} 而非定点 \texttt{int8}，多累加器版本（\texttt{qnn\_dotp8x4}）的计算结果与单链基线\textbf{不再逐位相同}。原因在于浮点加法每次对阶合并后都会产生舍入截断误差，破坏了代数结合律，即 $(a+b)+c \neq a+(b+c)$（在正负值交替抵消、大数吃小数情形下甚至会出现显著数值差异）。这直接决定了编译器在标准合规模式（\texttt{-O2}/\texttt{-O3}）下\textbf{被严格禁止自动将单累加器循环拆分为多条并行累加链}，只有当程序员显式传入 GCC 的 \texttt{-fassociative-math}（或包含 \texttt{-fno-signed-zeros -fno-trapping-math} 的更激进 \texttt{-ffast-math}）放宽 IEEE-754 严格语义时，编译器才会启用此类结合律重写与 SIMD 水平拆链归约。
+
+\subsection*{思考题 4：\texttt{custom-0} 多方冲突后果与 RISC-V 生态防冲突机制}
+\addcontentsline{toc}{subsection}{思考题 4：opcode 冲突后果与 RISC-V 生态防冲突机制}
+当三个课题组同时把各自设计的 \texttt{dotp8}、\texttt{crypto} 与 \texttt{sort} 指令塞入 \texttt{custom-0} 槽位并将各自编译的目标文件链接进同一可执行程序后：如果运行时三者恰好使用了相同的 \texttt{funct3}/\texttt{funct7} 子码，任何一颗具体处理器都只会依照自己硬连线的唯一译码电路去执行所有落在 \texttt{custom-0} 上的指令——因此调用另外两组指令时既\textbf{不会报错也不触发异常，而是静默错用错误的算子直接污染数据与内存状态}；仅当命中本芯片未定义的子码时才陷入非法指令异常。RISC-V 生态通过以下机制避免冲突：（1）标准扩展与厂商非标准扩展强制命名隔离（标准用 \texttt{Z*} 前缀经官方架构委员会统一评审分配编码，厂商自定义统一以 \texttt{X<厂商><扩展>} 命名并申报登记）；（2）在 ELF 目标文件中使用 \texttt{.riscv.attributes} 节区记录 \texttt{Tag\_RISCV\_arch}（如 \texttt{rv64i2p1\_...\_xvendor1p0}），链接器 \texttt{ld} 在链接期校验兼容属性并阻止冲突扩展混链；（3）Linux 内核与运行时提供 \texttt{riscv\_hwprobe} 系统调用供程序动态探测当前核真实支持何种扩展后选择执行路径。
+
+\subsection*{思考题 5：新增自定义指令在硬件之外的四大工程成本}
+\addcontentsline{toc}{subsection}{思考题 5：自定义指令全栈工程成本}
+\begin{enumerate}
+  \item[(a)] \textbf{编译器工具链}：需在 GCC/LLVM 后端编写新的机器描述或 TableGen 模式、注册 3 操作数读-改-写指令匹配约束（如 tied operand）、提供标准内置函数（intrinsic）并改造自动向量化成本模型；
+  \item[(b)] \textbf{操作系统与 ABI}：一旦新增指令引入专用累加寄存器或扩展控制状态寄存器（CSR），操作系统上下文切换（context switch）保存/恢复代码、\texttt{mstatus}/\texttt{sstatus} 脏位懒保存机制、C 函数调用规范（ABI）以及内核 \texttt{hwprobe} 探测接口均须同步修订；
+  \item[(c)] \textbf{调试器与性能分析工具}：GNU Binutils（\texttt{objdump}）、GDB 反汇编与寄存器检查窗口、LLVM-MC 以及 QEMU/gem5/\texttt{perf} 性能剖分工具均需补齐新助记符与事件解码表；
+  \item[(d)] \textbf{芯片功能验证}：\texttt{dotp8 rd, rs1, rs2} 拥有高达 $(2^{64})^3 = 2^{192}$ 种输入状态组合，不可能通过穷举仿真完成完备覆盖，必须构建 UVM 随机约束测试平台，专项覆盖极端有符号边界（如 $-128 \times (-128)$ 全负与交错饱和）、O3 流水级前推旁路（forwarding）冲突、精准异常恢复与误预测冲刷场景，并配合形式化等价验证（FEC）证明 RTL 与参考模型等价。
+\end{enumerate}
+
+\subsection*{思考题 6：实验六（DMA 独立硬件加速器）指标变化预习预测}
+\addcontentsline{toc}{subsection}{思考题 6：实验六 DMA 加速器预习预测}
+相对本次实验最快的 \texttt{qnn\_dotp8x4c}（\texttt{insts = 518,350}，\texttt{l1d\_mshr\_misses = 12,832}，\texttt{cycles = 239,322}），在实验六引入支持 DMA 直访内存的独立加速器后预测如下：
+\begin{enumerate}
+  \item[(a)] \textbf{CPU 指令数 \texttt{insts}}：大幅下降约 $5\times$（退缩至接近 10 万条非点积部分 \texttt{109K} 加上极少量写 MMIO 控制寄存器的配置指令），因为 CPU 不再执行任何矩阵元素级循环或 \texttt{ld}/\texttt{dotp8}；
+  \item[(b)] \textbf{CPU \texttt{l1d\_mshr\_misses} 与系统总访存流量}：CPU 自身的 \texttt{l1d\_mshr\_misses} 将急剧跌落至接近 0（仅剩激活缓冲与非矩阵杂项访问），原因是高达 784 KiB 的 $W_1$/$W_2$ 权重流全数改由加速器通过 DMA 直接从 L2/内存搬入片上 Scratchpad，不再经过 CPU L1D 与 Load Queue；而在系统总访存流量层面，若逐样本各自搬运则总字节量与原先约 820 KiB 持平（消除 CPU 重试干扰），若采用批处理或片上常驻权重则外部总流量还将再降数倍；
+  \item[(c)] \textbf{总执行周期 \texttt{cycles}}：显著低于当前最优的 $239{,}322$ 周期。虽然 DMA 启动与 MMIO 握手会引入固定启动延迟，但在 81.3 万次 MAC 的大型计算体内，加速器彻底摆脱了 CPU 取指带宽、分支预测、通用寄存器数量与 32 项 LQ 容量全部瓶颈，以宽位脉动阵列/多通道突发流水全速推进计算，从而带来显著的周期跨越。
+\end{enumerate}
+
+\clearpage
+\appendix
+\section*{附录：实验五全流程自动化运行脚本（\texttt{run.sh}）}
+\addcontentsline{toc}{section}{附录：实验五全流程自动化运行脚本}
+\begin{lstlisting}[language=bash]
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd "$(dirname "$0")"
+CSSYS_SETUP_FOR_BUILD=1 source ../setup.sh
+
+# Task 5: Functional verification (checksum + histogram + md5)
+for v in qnn qnn_dotp8my qnn_dotp8 qnn_dotp8u4 qnn_dotp8x2 qnn_dotp8x4 qnn_dotp8x4c; do
+  echo "=== $v ==="
+  gem5/build/RISCV/gem5.opt --outdir=out/ck_$v framework/cssys_se.py \
+    --cmd bench/bin/riscv/$v --options "8 2799" --cpu atomic 2>/dev/null \
+    | grep -E "checksum|histogram"
+done | tee results/task5_checksum.txt
+md5 -r bench/bin/riscv/qnn bench/bin/riscv/qnn_dotp8my | tee results/task5_md5.txt
+
+# Task 6a: Main performance table (--cpu o3 --dotp8-lat 3 across all 7 variants)
+for v in qnn qnn_dotp8my qnn_dotp8 qnn_dotp8u4 qnn_dotp8x2 qnn_dotp8x4 qnn_dotp8x4c; do
+  python3 framework/sweep.py --name lab5_$v --bench $v --bench-args "8 2799" \
+    --base "--cpu o3 --dotp8-lat 3" --jobs 1
+done
+
+# Task 6b: Latency sweep (dotp8-lat=1,2,3,4,6,8)
+for v in qnn_dotp8 qnn_dotp8x2 qnn_dotp8x4c; do
+  python3 framework/sweep.py --name lab5_lat_$v --bench $v --bench-args "8 2799" \
+    --base "--cpu o3" --vary dotp8-lat=1,2,3,4,6,8 --jobs 6
+  echo "--- $v ---"
+  python3 framework/report.py results/lab5_lat_$v.csv cycles ipc insts fetch_cache_lines icache_stall_cycles
+done | tee results/lab5_lat_report.txt
+\end{lstlisting}
+
+\end{document}

@@ -1,0 +1,57 @@
+扫描 'lab5_lat_qnn_dotp8': 6 个配置点, 并行度 6
+[  1/6] p000_dotp8-lat-1                               ok    8.3s  ipc=3.402
+[  2/6] p001_dotp8-lat-2                               ok    8.5s  ipc=3.027
+[  3/6] p002_dotp8-lat-3                               ok    8.6s  ipc=2.198
+[  4/6] p003_dotp8-lat-4                               ok    8.8s  ipc=1.748
+[  5/6] p004_dotp8-lat-6                               ok    8.9s  ipc=1.232
+[  6/6] p005_dotp8-lat-8                               ok    9.1s  ipc=0.949
+
+完成: 6/6 成功, 总耗时 9.1s
+结果: /Users/rinalic/Local/Github/XJTU-Labs/Computer-System/lab-5/results/lab5_lat_qnn_dotp8.csv
+--- qnn_dotp8 ---
+ dotp8-lat      cycles         ipc       insts  fetch_cache_lines  icache_stall_cycles
+----------  ----------  ----------  ----------  -----------------  -------------------
+         1   2.416e+05       3.402   8.219e+05           4546.000             9544.000
+         2   2.715e+05       3.027   8.219e+05           4543.000             9520.000
+         3   3.739e+05       2.198   8.219e+05           4553.000             9540.000
+         4   4.703e+05       1.748   8.219e+05           4560.000             9555.000
+         6   6.671e+05       1.232   8.219e+05           4570.000             9577.000
+         8   8.657e+05       0.949   8.219e+05           4581.000             9600.000
+扫描 'lab5_lat_qnn_dotp8x2': 6 个配置点, 并行度 6
+[  1/6] p000_dotp8-lat-1                               ok    8.0s  ipc=2.740
+[  2/6] p003_dotp8-lat-4                               ok    8.0s  ipc=2.465
+[  3/6] p001_dotp8-lat-2                               ok    8.1s  ipc=2.760
+[  4/6] p002_dotp8-lat-3                               ok    8.1s  ipc=2.707
+[  5/6] p004_dotp8-lat-6                               ok    8.2s  ipc=1.889
+[  6/6] p005_dotp8-lat-8                               ok    8.3s  ipc=1.460
+
+完成: 6/6 成功, 总耗时 8.3s
+结果: /Users/rinalic/Local/Github/XJTU-Labs/Computer-System/lab-5/results/lab5_lat_qnn_dotp8x2.csv
+--- qnn_dotp8x2 ---
+ dotp8-lat      cycles         ipc       insts  fetch_cache_lines  icache_stall_cycles
+----------  ----------  ----------  ----------  -----------------  -------------------
+         1   2.487e+05       2.740   6.816e+05           7842.000            16098.000
+         2   2.469e+05       2.760   6.816e+05           7842.000            16096.000
+         3   2.518e+05       2.707   6.816e+05           7842.000            16096.000
+         4   2.765e+05       2.465   6.816e+05           7846.000            16126.000
+         6   3.609e+05       1.889   6.816e+05           7859.000            16170.000
+         8    4.67e+05       1.460   6.816e+05           7859.000            16184.000
+扫描 'lab5_lat_qnn_dotp8x4c': 6 个配置点, 并行度 6
+[  1/6] p000_dotp8-lat-1                               ok    7.6s  ipc=2.168
+[  2/6] p001_dotp8-lat-2                               ok    7.7s  ipc=2.161
+[  3/6] p005_dotp8-lat-8                               ok    7.8s  ipc=1.857
+[  4/6] p002_dotp8-lat-3                               ok    7.8s  ipc=2.166
+[  5/6] p003_dotp8-lat-4                               ok    7.8s  ipc=2.108
+[  6/6] p004_dotp8-lat-6                               ok    7.8s  ipc=2.002
+
+完成: 6/6 成功, 总耗时 7.8s
+结果: /Users/rinalic/Local/Github/XJTU-Labs/Computer-System/lab-5/results/lab5_lat_qnn_dotp8x4c.csv
+--- qnn_dotp8x4c ---
+ dotp8-lat      cycles         ipc       insts  fetch_cache_lines  icache_stall_cycles
+----------  ----------  ----------  ----------  -----------------  -------------------
+         1   2.391e+05       2.168   5.184e+05           6799.000            14042.000
+         2   2.398e+05       2.161   5.184e+05           6791.000            14036.000
+         3   2.393e+05       2.166   5.184e+05           6794.000            14035.000
+         4   2.459e+05       2.108   5.184e+05           6792.000            14040.000
+         6   2.589e+05       2.002   5.184e+05           6793.000            14040.000
+         8   2.792e+05       1.857   5.184e+05           6792.000            14042.000
