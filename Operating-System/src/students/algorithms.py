@@ -3,7 +3,7 @@
 from lab_common import integer, StudentTaskPending
 from collections import deque
 
-import json
+import math
 
 REFERENCE = [7, 0, 1, 2, 0, 3, 0, 4, 2, 3, 0, 3, 2]
 
@@ -286,6 +286,69 @@ def scheduler(jobs, algorithm="RR", quantum=2, boost_interval=20) -> dict:
     raise StudentTaskPending("A2", "students/algorithms.py:scheduler")
 
 
+def normalize_ops(ops_raw) -> list[dict]:
+    normalized = []
+    for item in ops_raw:
+        if isinstance(item, (list, tuple)) and len(item) == 3:
+            action, name, count = item[0], item[1], item[2]
+            op = {"action": action, "name": name}
+            if action == "create":
+                op["blocks"] = count
+        elif isinstance(item, dict):
+            op = dict(item)
+        else:
+            raise ValueError("invalid operation format")
+
+        action = op.get("action")
+        name = op.get("name")
+        if action not in {"create", "delete"} or not isinstance(name, str) or not name:
+            raise ValueError("invalid action or name")
+        if action == "create":
+            has_b, has_s = "blocks" in op, "size_bytes" in op
+            if has_b == has_s:  # both present OR both missing
+                raise ValueError("create requires exactly one of blocks or size_bytes")
+            key = "blocks" if has_b else "size_bytes"
+            integer(op[key], 1, 10**9, key)
+        normalized.append(op)
+    return normalized
+
+
+def pick_block(
+    strategy: str, disk: list, data_blocks: int, block_size: int
+) -> tuple[list, int | None, str | None]:
+    """Given strategy, disk, requested number of data blocks, and block size, return ([chosen indices], index block, error)"""
+    match strategy:
+        case "contiguous":
+            curr = 0
+            for idx, slot in enumerate(disk):
+                if slot == None:
+                    curr += 1
+                    if curr == data_blocks:
+                        return (list(range(idx - data_blocks + 1, idx + 1)), None, None)
+                else:
+                    curr = 0
+            return ([], None, "insufficient contiguous blocks")
+
+        case "linked":
+            free = [idx for idx, slot in enumerate(disk) if slot is None]
+            if len(free) < data_blocks:
+                return ([], None, "insufficient free blocks")
+            return (free[:data_blocks], None, None)
+
+        case "indexed":
+            if (
+                data_blocks > block_size // 8
+            ):  # 1 index block can contain up to ground(block_size//8) pointers to data blocks
+                return ([], None, "exceeds single-level index capacity")
+
+            free = [idx for idx, slot in enumerate(disk) if slot is None]
+            if len(free) < data_blocks + 1:
+                return ([], None, "insufficient free blocks")
+            return (free[: data_blocks + 1], free[0], None)
+        case _:
+            raise ValueError("unexpected strategy")
+
+
 def disk_allocate(
     strategy="contiguous", blocks=24, operations=None, block_size=4096
 ) -> dict:
@@ -307,4 +370,171 @@ def disk_allocate(
     integer(blocks, 1, 128, "blocks")
     integer(block_size, 64, 65536, "block_size")
     # TODO：分配、释放、失败回滚、空间成本与逐步块图。
-    raise StudentTaskPending("A3", "students/algorithms.py:disk_allocate")
+    ops_raw = DISK_OPS if operations is None else operations
+
+    # normalize ops
+    ops = normalize_ops(ops_raw)
+
+    files: dict[str, dict] = {}
+    log = []
+    disk: list[None | str] = [None] * blocks
+
+    for op in ops:
+        success = True
+        error = None
+        allocated_this_step = []  # idx of slots allocated in this step
+        index_block = None  # under the indexed allocation, the idx of index block
+
+        # create
+        if op["action"] == "create":
+            # if already exist, error
+            if op["name"] in files:
+                error = f"{op['name']} already exist in disk"
+                success = False
+            else:
+                # calculate metrics
+                usable = block_size - 8 if strategy == "linked" else block_size
+                if "blocks" in op:
+                    data_blocks = op["blocks"]
+                    file_logical = data_blocks * block_size
+                    file_waste = 0
+                else:
+                    data_blocks = math.ceil(op["size_bytes"] / usable)
+                    file_logical = op["size_bytes"]
+                    file_waste = data_blocks * block_size - file_logical
+
+                file_meta = (
+                    0
+                    if strategy == "contiguous"
+                    else 8 * data_blocks if strategy == "linked" else block_size
+                )
+
+                # try to allocate blocks
+                chosen, index_block, error = pick_block(
+                    strategy, disk, data_blocks, block_size
+                )
+
+                if error is None:
+                    # success, update disk
+                    for i in chosen:
+                        disk[i] = op["name"]
+
+                    # update files
+                    files[op["name"]] = {
+                        "blocks": chosen,
+                        "index_block": index_block,
+                        "logical_bytes": file_logical,
+                        "internal_waste_bytes": file_waste,
+                        "metadata_bytes": file_meta,
+                    }
+
+                    allocated_this_step = chosen
+                else:
+                    success = False
+
+        # delete:
+        else:
+            try:
+                # remove from files
+                file = files.pop(op["name"])
+                # update disk
+                for i in file["blocks"]:
+                    disk[i] = None
+
+            except KeyError:
+                success = False
+                error = f"{op['name']} does not exist"
+
+        free_blocks = 0
+        largest_free_run = 0
+        curr = 0
+        for slot in disk:
+            if slot is None:
+                curr += 1
+                free_blocks += 1
+                largest_free_run = max(largest_free_run, curr)
+            else:
+                curr = 0
+
+        # append log
+        log.append(
+            {
+                "operation": op,
+                "success": success,
+                "error": error,
+                "map": list(disk),
+                "allocated_this_step": allocated_this_step,  # list[int]
+                "index_block": index_block,  # int or None
+                "free_blocks": free_blocks,
+                "largest_free_run": largest_free_run,
+                "free_run_fragmentation": (
+                    0.0 if free_blocks == 0 else 1.0 - largest_free_run / free_blocks
+                ),
+                "logical_bytes": sum(f["logical_bytes"] for f in files.values()),
+                "internal_waste_bytes": sum(
+                    f["internal_waste_bytes"] for f in files.values()
+                ),
+                "metadata_bytes": sum(f["metadata_bytes"] for f in files.values()),
+                "allocated_fraction": (blocks - free_blocks) / blocks,
+            }
+        )
+
+    # Final return dict:
+    return {
+        "strategy": strategy,
+        "block_count": blocks,
+        "block_size_bytes": block_size,
+        "files": files,
+        "log": log,
+        "assumptions": [
+            "Pure discrete block-allocation simulation; does not write to real disk.",
+            "free_run_fragmentation is a simulation proxy metric, not real filesystem fragmentation.",
+            "Linked allocation reserves 8 bytes per block for the next-block pointer; single-level indexed allocation uses 1 index block holding up to block_size // 8 block pointers.",
+        ],
+    }
+
+
+if __name__ == "__main__":
+    disk = [None, None, "B", "B", None, None, None]
+    print(normalize_ops(DISK_OPS))
+    print(pick_block("contiguous", disk, 3, 4096))
+    print(pick_block("linked", disk, 5, 4096))
+    print(pick_block("indexed", disk, 4, 4096))
+
+    import json
+
+    with open(
+        "/home/rin/Local/Github/XJTU-Labs/Operating-System/src/students/result.json",
+        "w",
+    ) as file:
+        file.write(
+            json.dumps(
+                disk_allocate(
+                    operations=(
+                        [
+                            {
+                                "action": "create",
+                                "name": "A",
+                                "size_bytes": 4096 * 12 - 5,
+                            },
+                            {
+                                "action": "create",
+                                "name": "B",
+                                "size_bytes": 4096 * 12 - 3,
+                            },
+                            {
+                                "action": "delete",
+                                "name": "B",
+                                "size_bytes": 4096,
+                            },
+                            {
+                                "action": "create",
+                                "name": "C",
+                                "size_bytes": 1024,
+                            },
+                        ]
+                    )
+                ),
+                indent=2,
+            )
+        )
