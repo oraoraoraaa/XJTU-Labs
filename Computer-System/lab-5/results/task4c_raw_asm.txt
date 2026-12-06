@@ -1,0 +1,27 @@
+0000000000010a80 <dot_i8>:
+   10a80:	41f6579b          	sraiw	a5,a2,0x1f
+   10a84:	01d7d79b          	srliw	a5,a5,0x1d
+   10a88:	9fb1                	addw	a5,a5,a2
+   10a8a:	4037d79b          	sraiw	a5,a5,0x3
+   10a8e:	078e                	slli	a5,a5,0x3
+   10a90:	97aa                	add	a5,a5,a0
+   10a92:	06f57763          	bgeu	a0,a5,10b00 <dot_i8+0x80>
+   10a96:	4701                	li	a4,0
+   10a98:	00000013          	nop
+   10a9c:	00000013          	nop
+   10aa0:	00000013          	nop
+   10aa4:	00000013          	nop
+   10aa8:	00000013          	nop
+   10aac:	00000013          	nop
+   10ab0:	00000013          	nop
+   10ab4:	00000013          	nop
+   10ab8:	00000013          	nop
+   10abc:	00000013          	nop
+   10ac0:	0521                	addi	a0,a0,8
+   10ac2:	05a1                	addi	a1,a1,8
+   10ac4:	ff853683          	ld	a3,-8(a0)
+   10ac8:	ff85b603          	ld	a2,-8(a1)
+   10acc:	00c6870b          	.insn	4, 0x00c6870b
+   10ad0:	fef568e3          	bltu	a0,a5,10ac0 <dot_i8+0x40>
+   10ad4:	0007051b          	sext.w	a0,a4
+   10ad8:	8082                	ret

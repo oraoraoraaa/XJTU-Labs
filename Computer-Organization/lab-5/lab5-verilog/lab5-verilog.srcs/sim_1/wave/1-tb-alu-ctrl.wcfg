@@ -1,0 +1,54 @@
+<?xml version='1.0' encoding='utf-8'?>
+<wave_config>
+  <wave_state>
+   </wave_state>
+  <db_ref_list>
+    <db_ref path="D:/Local/Github/XJTU-Labs/Computer-Organization/lab-5/lab5-verilog/.verification/tb_alu_ctrl.wdb" id="1">
+      <top_modules>
+        <top_module name="tb_alu_ctrl" />
+      </top_modules>
+    </db_ref>
+  </db_ref_list>
+  <zoom_setting>
+    <ZoomStartTime time="0.000 ns" />
+    <ZoomEndTime time="80.000 ns" />
+    <Cursor1Time time="0.000 ns" />
+  </zoom_setting>
+  <column_width_setting>
+   </column_width_setting>
+  <WVObjectSize size="7" />
+  <wvobject fp_name="/tb_alu_ctrl/aluOp" type="array">
+    <obj_property name="ElementShortName">aluOp[2:0]</obj_property>
+    <obj_property name="ObjectShortName">aluOp[2:0]</obj_property>
+    <obj_property name="Radix">BINARYRADIX</obj_property>
+  </wvobject>
+  <wvobject fp_name="/tb_alu_ctrl/func" type="array">
+    <obj_property name="ElementShortName">func[5:0]</obj_property>
+    <obj_property name="ObjectShortName">func[5:0]</obj_property>
+    <obj_property name="Radix">BINARYRADIX</obj_property>
+  </wvobject>
+  <wvobject fp_name="/tb_alu_ctrl/aluCtrl" type="array">
+    <obj_property name="ElementShortName">aluCtrl[2:0]</obj_property>
+    <obj_property name="ObjectShortName">aluCtrl[2:0]</obj_property>
+    <obj_property name="Radix">BINARYRADIX</obj_property>
+  </wvobject>
+  <wvobject fp_name="/tb_alu_ctrl/srcA" type="array">
+    <obj_property name="ElementShortName">srcA[31:0]</obj_property>
+    <obj_property name="ObjectShortName">srcA[31:0]</obj_property>
+    <obj_property name="Radix">HEXRADIX</obj_property>
+  </wvobject>
+  <wvobject fp_name="/tb_alu_ctrl/srcB" type="array">
+    <obj_property name="ElementShortName">srcB[31:0]</obj_property>
+    <obj_property name="ObjectShortName">srcB[31:0]</obj_property>
+    <obj_property name="Radix">HEXRADIX</obj_property>
+  </wvobject>
+  <wvobject fp_name="/tb_alu_ctrl/aluResult" type="array">
+    <obj_property name="ElementShortName">aluResult[31:0]</obj_property>
+    <obj_property name="ObjectShortName">aluResult[31:0]</obj_property>
+    <obj_property name="Radix">HEXRADIX</obj_property>
+  </wvobject>
+  <wvobject fp_name="/tb_alu_ctrl/zero" type="logic">
+    <obj_property name="ElementShortName">zero</obj_property>
+    <obj_property name="ObjectShortName">zero</obj_property>
+  </wvobject>
+</wave_config>

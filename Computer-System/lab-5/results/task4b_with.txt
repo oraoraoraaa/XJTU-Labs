@@ -1,0 +1,27 @@
+0000000000010a80 <dot_i8>:
+   10a80:	sraiw	a5,a2,0x1f
+   10a84:	srliw	a5,a5,0x1d
+   10a88:	addw	a5,a5,a2
+   10a8a:	sraiw	a5,a5,0x3
+   10a8e:	slli	a5,a5,0x3
+   10a90:	add	a5,a5,a0
+   10a92:	bgeu	a0,a5,10b00 <dot_i8+0x80>
+   10a96:	li	a4,0
+   10a98:	nop
+   10a9c:	nop
+   10aa0:	nop
+   10aa4:	nop
+   10aa8:	nop
+   10aac:	nop
+   10ab0:	nop
+   10ab4:	nop
+   10ab8:	nop
+   10abc:	nop
+   10ac0:	addi	a0,a0,8
+   10ac2:	addi	a1,a1,8
+   10ac4:	ld	a3,-8(a0)
+   10ac8:	ld	a2,-8(a1)
+   10acc:	.insn	4, 0x00c6870b
+   10ad0:	bltu	a0,a5,10ac0 <dot_i8+0x40>
+   10ad4:	sext.w	a0,a4
+   10ad8:	ret

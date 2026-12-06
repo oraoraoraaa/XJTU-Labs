@@ -1,0 +1,21 @@
+=== qnn ===
+qnn samples=8 seed=0x00000aef checksum=0x55357a77
+class histogram: 0 1 0 2 1 0 0 0 0 4
+=== qnn_dotp8my ===
+qnn samples=8 seed=0x00000aef checksum=0x55357a77
+class histogram: 0 1 0 2 1 0 0 0 0 4
+=== qnn_dotp8 ===
+qnn samples=8 seed=0x00000aef checksum=0x55357a77
+class histogram: 0 1 0 2 1 0 0 0 0 4
+=== qnn_dotp8u4 ===
+qnn samples=8 seed=0x00000aef checksum=0x55357a77
+class histogram: 0 1 0 2 1 0 0 0 0 4
+=== qnn_dotp8x2 ===
+qnn samples=8 seed=0x00000aef checksum=0x55357a77
+class histogram: 0 1 0 2 1 0 0 0 0 4
+=== qnn_dotp8x4 ===
+qnn samples=8 seed=0x00000aef checksum=0x55357a77
+class histogram: 0 1 0 2 1 0 0 0 0 4
+=== qnn_dotp8x4c ===
+qnn samples=8 seed=0x00000aef checksum=0x55357a77
+class histogram: 0 1 0 2 1 0 0 0 0 4

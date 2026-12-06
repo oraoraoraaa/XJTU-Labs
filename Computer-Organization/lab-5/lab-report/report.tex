@@ -1,0 +1,1116 @@
+\documentclass[12pt,a4paper]{ctexart}
+\usepackage[margin=2.2cm]{geometry}
+\usepackage{graphicx,booktabs,amsmath,float,hyperref,xcolor,listings}
+\lstset{language=Verilog,basicstyle=\ttfamily\footnotesize,keywordstyle=\color{blue!70!black},commentstyle=\color{green!40!black},stringstyle=\color{orange!60!black},showstringspaces=false,breaklines=true,columns=fullflexible,keepspaces=true,frame=single,tabsize=4}
+\setlength{\emergencystretch}{2em}
+\newcommand{\reporttitle}{计算机组成与系统结构专题实验\\实验五：微结构设计与指令译码}
+\newcommand{\authname}{李祥熙}
+\newcommand{\authid}{2234412799}
+\newcommand{\class}{计算机2301}
+\title{\reporttitle}
+\author{姓名：\authname\quad 班级：\class\\学号：\authid}
+\date{2026年12月5日}
+\begin{document}
+\maketitle
+\tableofcontents
+\newpage
+\section{实验目的}
+\begin{itemize}
+\item 掌握MIPS单周期处理器微结构中控制单元与数据通路的划分方法及接口时序关系。
+\item 按照真值表与门级译码逻辑设计主译码器\texttt{controller}与ALU译码器\texttt{alu\_ctrl}，完成支持\texttt{\{addu, subu, ori, lw, sw, beq, lui, nop\}}指令集的指令译码器。
+\item 集成PC、指令存储器、寄存器文件、立即数扩展、ALU及数据存储器，构建完整单周期MIPS数据通路。
+\item 编写自检查测试平台并利用周期精确参考模型验证各模块及整机程序执行的正确性，观察分析Verilog仿真波形。
+\end{itemize}
+
+\section{实验过程}
+\subsection{实验环境与时序约定}
+实验使用Windows系统、AMD Vivado 2026.1及其XSim仿真器，采用Verilog语言编写RTL设计与测试平台，工程目标器件为\texttt{xc7a35tcsg324-1}。仿真时间单位为1 ns，时间精度为1 ps，处理器时钟周期为10 ns（高电平5 ns、低电平5 ns）。
+
+组合逻辑译码模块（主译码器、ALU译码器、32位指令译码器）与32位ALU均不含时钟和存储元件，测试平台以10 ns为间隔施加激励并在区间末尾核对输出。单周期处理器中，PC、寄存器文件写端口及数据存储器写端口在时钟上升沿更新，高电平有效复位\texttt{rst}采用异步清零；指令读取、寄存器双端口读取、ALU运算、控制译码以及数据存储器读出均为组合响应，在一个时钟周期内完成取指、译码、执行、访存和写回（或在上升沿完成写入）。
+
+\subsection{实现与验证步骤}
+首先依据端口定义和真值表编写主译码器\texttt{controller}与ALU译码器\texttt{alu\_ctrl}，随后构建顶层32位指令译码器\texttt{instr\_decoder}，显式识别八条目标指令并屏蔽\texttt{nop}与未定义编码的写使能和分支控制。接着在实验三ALU与实验四存储器/寄存器文件基础上完成\texttt{mips\_alu}、\texttt{reg\_file}、\texttt{imem}/\texttt{dmem}与单周期顶层\texttt{mips\_single\_cycle}。
+
+测试阶段依次在XSim中运行四个自检查测试平台：\texttt{tb\_controller}对64种6位\texttt{op}编码做穷举核对；\texttt{tb\_alu\_ctrl}对全部512种\texttt{\{aluOp, func\}}组合及1000组随机操作数核对；\texttt{tb\_instr\_decoder}检查定向指令、全\texttt{op}/\texttt{func}/\texttt{shamt}边界及2000条随机32位指令；\texttt{tb\_mips\_single\_cycle}加载包含全部八条指令的64字机器码程序\texttt{program.hex}，用独立的周期精确参考模型在每个上升沿前后比对\texttt{pc}、\texttt{instr}、全部32个寄存器及64个数据存储单元。所有检查使用四态不等运算符\texttt{!==}，出现未知态或高阻态立即报错退出。
+
+\section{实验内容}
+\subsection{主译码器Controller设计}
+主译码器接收6位操作码\texttt{op[5:0]}，输出寄存器写目的选择\texttt{regDst}、ALU第二操作数选择\texttt{aluSrc}、寄存器写使能\texttt{regWrite}、数据存储器读控制\texttt{memRead}与写控制\texttt{memWrite}、2位写回数据选择\texttt{memToReg[1:0]}、立即数扩展方式控制\texttt{extOp}、分支控制\texttt{branch}以及传递给ALU译码器的3位信号\texttt{aluOp[2:0]}。各指令真值表对应关系如下：
+\begin{table}[H]
+\centering
+\caption{主译码器真值表}
+\begin{tabular}{cccccccccc}
+\toprule
+指令 & \texttt{op[5:0]} & \texttt{regDst} & \texttt{aluSrc} & \texttt{regWrite} & \texttt{memRead} & \texttt{memWrite} & \texttt{memToReg} & \texttt{extOp} & \texttt{branch} / \texttt{aluOp} \\
+\midrule
+R型(\texttt{addu}/\texttt{subu}) & \texttt{000000} & 1 & 0 & 1 & 0 & 0 & \texttt{00} & 0 & 0 / \texttt{000} \\
+\texttt{lw} & \texttt{100011} & 0 & 1 & 1 & 1 & 0 & \texttt{10} & 0 & 0 / \texttt{001} \\
+\texttt{sw} & \texttt{101011} & 0 & 1 & 0 & 0 & 1 & \texttt{00} & 0 & 0 / \texttt{001} \\
+\texttt{beq} & \texttt{000100} & 0 & 0 & 0 & 0 & 0 & \texttt{00} & 0 & 1 / \texttt{010} \\
+\texttt{lui} & \texttt{001111} & 0 & 0 & 1 & 0 & 0 & \texttt{01} & 0 & 0 / \texttt{011} \\
+\texttt{ori} & \texttt{001101} & 0 & 1 & 1 & 0 & 0 & \texttt{00} & 1 & 0 / \texttt{111} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+设计采用“与平面译码+或平面输出”结构：
+\begin{lstlisting}
+assign regDst   = is_r;
+assign aluSrc   = is_lw | is_sw | is_ori;
+assign regWrite = is_r | is_lw | is_lui | is_ori;
+assign memRead  = is_lw;
+assign memWrite = is_sw;
+assign memToReg = {is_lw, is_lui};
+// extOp=0: sign-extension (lw/sw/beq); extOp=1: zero-extension (ori).
+assign extOp    = is_ori;
+assign branch   = is_beq;
+assign aluOp    = {is_ori, (is_beq | is_lui | is_ori), (is_lw | is_sw | is_lui | is_ori)};
+\end{lstlisting}
+需要特别注意\texttt{extOp}的极性约定：\texttt{extOp=0}表示对16位立即数执行符号扩展（用于\texttt{lw}、\texttt{sw}的地址偏移和\texttt{beq}的分支偏移），而\texttt{extOp=1}仅在\texttt{ori}指令时有效，执行零扩展以保持逻辑或高位为0。\texttt{memToReg[1:0]}分别以\texttt{00}选择ALU结果、\texttt{01}选择高位加载立即数\texttt{\{imm, 16'b0\}}、\texttt{10}选择数据存储器读出值。
+
+\subsection{ALU译码器ALUCtrl与运算单元设计}
+ALU译码器由主译码器输出的\texttt{aluOp[2:0]}和指令低6位函数码\texttt{func[5:0]}共同产生3位\texttt{aluCtrl[2:0]}：
+\begin{table}[H]
+\centering
+\caption{ALU译码真值表与运算映射}
+\begin{tabular}{cccc}
+\toprule
+指令 & \texttt{aluOp[2:0]} & \texttt{func[5:0]} & \texttt{aluCtrl[2:0]} / 运算 \\
+\midrule
+\texttt{lw} / \texttt{sw} & \texttt{001} & 任意 & \texttt{010}（加法） \\
+\texttt{beq} & \texttt{010} & 任意 & \texttt{011}（减法） \\
+\texttt{lui} & \texttt{011} & 任意 & \texttt{111}（低16位左移16位） \\
+\texttt{ori} & \texttt{111} & 任意 & \texttt{001}（按位或） \\
+\texttt{addu} & \texttt{000} & \texttt{100001} & \texttt{010}（无符号模加） \\
+\texttt{subu} & \texttt{000} & \texttt{100011} & \texttt{011}（无符号模减） \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+在\texttt{alu\_ctrl}中先产生六个最小项，再组合出\texttt{aluCtrl}三位输出；\texttt{mips\_alu}根据\texttt{aluCtrl}执行按位与（\texttt{000}）、按位或（\texttt{001}）、加（\texttt{010}）、减（\texttt{011}）及\texttt{lui}移位拼接（\texttt{111}），并输出零标志\texttt{zero = (aluResult == 32'b0)}。由于\texttt{addu}与\texttt{subu}均使用32位无符号截断算术，结果直接取低32位。
+
+\subsection{32位指令译码器与nop空指令处理}
+\texttt{instr\_decoder}模块将32位指令\texttt{instr[31:0]}按MIPS格式切分为\texttt{op}、\texttt{rs}、\texttt{rt}、\texttt{rd}、\texttt{shamt}、\texttt{func}和\texttt{imm}，并例化\texttt{controller}与\texttt{alu\_ctrl}产生原始控制信号。由于所有R型指令的\texttt{op}均为\texttt{000000}，若仅按\texttt{op}译码，\texttt{nop}（\texttt{0x00000000}）以及其他未支持的R型指令也会使主译码器给出\texttt{regWrite=1}。尽管写入\texttt{\$0}会被寄存器堆屏蔽，但当其他指令字段非零或遇到非法\texttt{func}/\texttt{shamt}时，必须在译码级彻底阻断控制信号：
+\begin{lstlisting}
+assign is_nop = (instr == 32'h0000_0000);
+wire active_instr = is_addu | is_subu | is_ori | is_lw | is_sw | is_beq | is_lui;
+assign valid_instr = active_instr | is_nop;
+
+assign regWrite = active_instr ? raw_regWrite : 1'b0;
+assign memRead  = active_instr ? raw_memRead  : 1'b0;
+assign memWrite = active_instr ? raw_memWrite : 1'b0;
+assign branch   = active_instr ? raw_branch   : 1'b0;
+\end{lstlisting}
+其中\texttt{addu}和\texttt{subu}同时要求\texttt{op=000000}与\texttt{shamt=00000}。
+
+\subsection{单周期MIPS数据通路设计}
+顶层模块\texttt{mips\_single\_cycle}串联取指、译码、执行、访存和写回五部分通路。指令存储器\texttt{imem}与数据存储器\texttt{dmem}均采用64字、32位字寻址结构，分别使用\texttt{pc[7:2]}和\texttt{aluResult[7:2]}作为字索引。\texttt{reg\_file}提供两个异步读端口与一个同步写端口，且读取\texttt{\$0}恒返回0、禁止写入\texttt{\$0}。
+
+数据通路中的多路选择与分支地址计算如下：
+\begin{lstlisting}
+assign pcPlus4  = pc + 32'd4;
+assign pcBranch = pcPlus4 + {extImm[29:0], 2'b00};
+assign pcSrc    = branch & zero;
+assign pcNext   = pcSrc ? pcBranch : pcPlus4;
+
+assign writeReg = regDst ? rd : rt;
+assign extImm   = extOp ? {16'b0, imm} : {{16{imm[15]}}, imm};
+assign srcB     = aluSrc ? extImm : rd2;
+assign luiImm   = {imm, 16'b0};
+assign wbData   = (memToReg == 2'b10) ? memReadData :
+                  (memToReg == 2'b01) ? luiImm : aluResult;
+\end{lstlisting}
+当执行\texttt{beq}且两源寄存器相等时，ALU做减法得0使\texttt{zero=1}，从而\texttt{pcSrc=1}，下一周期PC跳转至\texttt{pc+4+(SignImm<<2)}；对于其余指令或条件不成立的\texttt{beq}，\texttt{pcSrc=0}，PC按\texttt{pc+4}顺序递增。
+
+\section{实验结果}
+\subsection{主译码器控制信号波形}
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{images/0-tb-controller.png}
+\caption{主译码器对各类操作码的控制输出波形}
+\end{figure}
+0--60 ns内\texttt{op}依次输入\texttt{000000}（R型）、\texttt{100011}（\texttt{lw}）、\texttt{101011}（\texttt{sw}）、\texttt{000100}（\texttt{beq}）、\texttt{001111}（\texttt{lui}）和\texttt{001101}（\texttt{ori}）。波形显示：R型指令使\texttt{regDst=1}且\texttt{regWrite=1}；\texttt{lw}使\texttt{aluSrc=1}、\texttt{memRead=1}、\texttt{regWrite=1}且\texttt{memToReg=10}；\texttt{sw}使\texttt{aluSrc=1}、\texttt{memWrite=1}；\texttt{beq}使\texttt{branch=1}、\texttt{aluOp=010}；\texttt{lui}使\texttt{memToReg=01}、\texttt{aluOp=011}；仅\texttt{ori}将\texttt{extOp}置1并给出\texttt{aluOp=111}。60--80 ns输入未在本实验指令集中的\texttt{001000}（\texttt{addi}）与\texttt{000010}（\texttt{j}），全部控制输出保持0；80 ns后开始对全部64种操作码遍历检查。
+
+\subsection{ALU译码器与运算输出波形}
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{images/1-tb-alu-ctrl.png}
+\caption{ALU译码器输出及32位ALU边界运算波形}
+\end{figure}
+0--20 ns对应\texttt{lw}与\texttt{sw}（\texttt{aluOp=001}），\texttt{aluCtrl}均输出\texttt{010}，分别完成\texttt{00000010+00000004=00000014}与带负偏移的\texttt{00000010+fffffffc=0000000c}。20--30 ns对应\texttt{beq}（\texttt{aluOp=010}），\texttt{aluCtrl=011}对两相等操作数\texttt{00000005}相减得到0且\texttt{zero=1}。30--50 ns分别演示\texttt{lui}拼接得到\texttt{12340000}以及\texttt{ori}与\texttt{00008678}按位或得到\texttt{12348678}。50--70 ns在\texttt{aluOp=000}下由\texttt{func}区分\texttt{addu}（\texttt{100001}）与\texttt{subu}（\texttt{100011}），其中\texttt{7fffffff+1}无符号环绕得到\texttt{80000000}，\texttt{0-1}借位环绕得到\texttt{ffffffff}。70--80 ns输入\texttt{func=000000}，\texttt{aluCtrl}输出\texttt{000}，不触发任何写或分支动作。
+
+\subsection{32位指令译码器与nop屏蔽波形}
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{images/2-tb-instr-decoder.png}
+\caption{32位指令译码器对合法指令、nop及未支持指令的译码波形}
+\end{figure}
+0--10 ns输入\texttt{00000000}（\texttt{nop}），\texttt{valid\_instr=1}且\texttt{is\_nop=1}，尽管\texttt{op=000000}，门控逻辑将\texttt{regDst}、\texttt{regWrite}等控制位全部保持为0。10--80 ns依次译码\texttt{lui}、\texttt{ori}、\texttt{addu}、\texttt{subu}、\texttt{sw}、\texttt{lw}和\texttt{beq}，\texttt{valid\_instr}均为1且\texttt{is\_nop=0}，各控制信号及\texttt{aluCtrl}均与真值表一致。80--100 ns输入未支持的R型指令\texttt{00020840}（\texttt{sll}）与I型指令\texttt{20010005}（\texttt{addi}），\texttt{valid\_instr}翻转为0，同时所有写使能、访存使能和分支使能被彻底屏蔽为0。
+
+\subsection{单周期CPU的立即数扩展、算术运算与nop执行}
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{images/3-tb-cpu-alu-imm.png}
+\caption{单周期CPU前100 ns取指、立即数加载及算术与nop执行波形}
+\end{figure}
+0--10 ns为异步复位区间（\texttt{rst=1}），\texttt{pc}保持\texttt{00000000}，取指得到\texttt{3c011234}（\texttt{lui \$1, 0x1234}），\texttt{memToReg=01}使\texttt{wbData=12340000}；15 ns上升沿写回\texttt{\$1}并将\texttt{pc}更新为\texttt{00000004}。随后执行\texttt{34218678}（\texttt{ori \$1, \$1, 0x8678}），\texttt{extOp=1}执行零扩展得到\texttt{12348678}，而非符号扩展成高16位全1。45 ns之后依次执行\texttt{addu \$4, \$2, \$3}（\texttt{7fffffff+1=80000000}）与\texttt{subu \$5, \$4, \$1}（\texttt{80000000-12348678=6dcb7988}）。75--85 ns在\texttt{pc=0000001c}处执行\texttt{nop}（\texttt{00000000}），\texttt{regWrite=0}，所有寄存器保持不变。85--95 ns在\texttt{pc=00000020}处执行\texttt{addu \$0, \$1, \$2}，虽然\texttt{wbData=92348677}，但寄存器堆拒绝修改\texttt{\$0}。
+
+\subsection{单周期CPU的访存指令lw与sw波形}
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{images/4-tb-cpu-mem-lw-sw.png}
+\caption{单周期CPU执行正负偏移sw与lw指令波形}
+\end{figure}
+95--105 ns执行\texttt{34060010}将基址\texttt{00000010}写入\texttt{\$6}。105--125 ns先后执行\texttt{acc10004}（\texttt{sw \$1, 4(\$6)}）与\texttt{acc5fffc}（\texttt{sw \$5, -4(\$6)}）：两周期内\texttt{memWrite=1}，\texttt{aluResult}分别算出字节地址\texttt{00000014}与\texttt{0000000c}（字索引5与3），写数据通路\texttt{memWriteData}分别输出\texttt{12348678}和\texttt{6dcb7988}并在上升沿写入\texttt{dmem}。125--145 ns依次执行\texttt{8cc70004}（\texttt{lw \$7, 4(\$6)}）与\texttt{8cc8fffc}（\texttt{lw \$8, -4(\$6)}），此时\texttt{memRead=1}且\texttt{memToReg=10}，\texttt{wbData}异步读出刚才写入的两个数据字并分别写回\texttt{\$7}与\texttt{\$8}。
+
+\subsection{单周期CPU的beq条件分支与循环控制}
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{images/5-tb-cpu-beq-control.png}
+\caption{单周期CPU执行循环累加与beq前后向跳转控制波形}
+\end{figure}
+波形展示计数循环（\texttt{r9\_cnt}初值3递减至0，\texttt{r10\_sum}累加得\texttt{3+2+1=6}）的分支控制过程。195--205 ns在\texttt{pc=0000004c}处执行无条件回跳\texttt{1000fffc}（\texttt{beq \$0, \$0, -4}），\texttt{branch=1}、\texttt{zero=1}使\texttt{pcSrc=1}，下一周期\texttt{pc}由\texttt{0000004c}跳回循环入口\texttt{00000040}。205--245 ns第二轮迭代将\texttt{r10\_sum}更新为5、\texttt{r9\_cnt}更新为1，在\texttt{pc=00000048}（\texttt{11200002}，\texttt{beq \$9, \$0, 2}）处因\texttt{aluResult=00000001}、\texttt{zero=0}、\texttt{pcSrc=0}而顺序进入\texttt{0000004c}并再次回跳。245--275 ns第三轮迭代将\texttt{r10\_sum}更新为6、\texttt{r9\_cnt}减为0，此时在\texttt{pc=00000048}处因\texttt{aluResult=00000000}、\texttt{zero=1}、\texttt{pcSrc=1}触发正向跳转，直接跳过\texttt{0000004c}与诱饵指令\texttt{00000050}（\texttt{ori \$11, \$0, 0xdead}）到达\texttt{00000054}（\texttt{acca0008}，\texttt{sw \$10, 8(\$6)}），使\texttt{memWrite=1}并将最终结果\texttt{00000006}写入数据存储器第6字。
+
+\subsection{自检查测试汇总}
+全部四个测试平台在Vivado XSim 2026.1下完成编译、展开和仿真。实际运行摘要如下：
+\begin{lstlisting}[language={}]
+Vivado XSim 2026.1 - Lab 5 self-checking behavioral simulations
+Clock period 10 ns; combinational decoders/ALU and single-cycle MIPS processor.
+PASS tb_alu_ctrl: 8 directed + 512 exhaustive (aluOp,func) + 1000 random ALU checks
+PASS tb_controller: 8 directed + all 64 opcodes verified
+PASS tb_instr_decoder: 10 directed + opcode/func/shamt sweeps + 2000 random 32-bit instructions
+PASS tb_mips_single_cycle: 30 cycles, all 8 instructions (addu/subu/ori/lw/sw/beq/lui/nop) and architectural state verified
+ALL 4 TESTBENCHES PASSED
+\end{lstlisting}
+主译码器穷举全部64种\texttt{op}，ALU译码器穷举全部512种\texttt{\{aluOp, func\}}组合并结合1000次随机ALU检查，32位指令译码器覆盖定向指令、字段边界及2000条随机32位编码，单周期处理器完成30个周期逐拍状态核对及最终寄存器/内存全量核对，均通过，无未知态或失败输出。
+断
+\section{总结}
+本实验完成了支持\texttt{\{addu, subu, ori, lw, sw, beq, lui, nop\}}指令集的MIPS控制单元与单周期微结构设计，四个自检查测试平台全部通过，六张Vivado仿真波形清晰验证了译码逻辑、数据通路以及分支访存时序关系。
+
+两级译码结构将与指令格式相关的固定操作解码集中在主译码器，将R型函数码细分交给ALU译码器，简化了组合逻辑复杂度。
+
+验证中将主译码器\texttt{extOp=0}符号扩展与\texttt{extOp=1}零扩展的极性、\texttt{memToReg}三位通道选择以及\texttt{beq}字偏移左移2位等细节纳入独立参考模型逐拍校验。
+
+\clearpage
+\section*{附录：完整源代码}
+\addcontentsline{toc}{section}{附录：完整源代码}
+\subsection*{设计模块}
+\subsubsection*{\texttt{alu\_ctrl.v}}
+\begin{lstlisting}
+`timescale 1ns / 1ps
+
+module alu_ctrl (
+    input  wire [2:0] aluOp,
+    input  wire [5:0] func,
+    output wire [2:0] aluCtrl
+);
+    wire m_lw_sw = (aluOp == 3'b001);
+    wire m_beq   = (aluOp == 3'b010);
+    wire m_lui   = (aluOp == 3'b011);
+    wire m_ori   = (aluOp == 3'b111);
+    wire m_addu  = (aluOp == 3'b000) && (func == 6'b100001);
+    wire m_subu  = (aluOp == 3'b000) && (func == 6'b100011);
+
+    assign aluCtrl[2] = m_lui;
+    assign aluCtrl[1] = m_lw_sw | m_beq | m_lui | m_addu | m_subu;
+    assign aluCtrl[0] = m_beq | m_lui | m_ori | m_subu;
+endmodule
+\end{lstlisting}
+结合3位\texttt{aluOp}与6位\texttt{func}产生3位\texttt{aluCtrl}，覆盖\texttt{lw/sw}、\texttt{beq}、\texttt{lui}、\texttt{ori}、\texttt{addu}和\texttt{subu}。
+
+\subsubsection*{\texttt{controller.v}}
+\begin{lstlisting}
+`timescale 1ns / 1ps
+
+module controller (
+    input  wire [5:0] op,
+    output wire       regDst,
+    output wire       aluSrc,
+    output wire       regWrite,
+    output wire       memRead,
+    output wire       memWrite,
+    output wire [1:0] memToReg,
+    output wire       extOp,
+    output wire       branch,
+    output wire [2:0] aluOp
+);
+    wire is_r   = (op == 6'b000000);
+    wire is_lw  = (op == 6'b100011);
+    wire is_sw  = (op == 6'b101011);
+    wire is_beq = (op == 6'b000100);
+    wire is_lui = (op == 6'b001111);
+    wire is_ori = (op == 6'b001101);
+
+    assign regDst   = is_r;
+    assign aluSrc   = is_lw | is_sw | is_ori;
+    assign regWrite = is_r | is_lw | is_lui | is_ori;
+    assign memRead  = is_lw;
+    assign memWrite = is_sw;
+    assign memToReg = {is_lw, is_lui};
+    // extOp=0: sign-extension (lw/sw/beq); extOp=1: zero-extension (ori).
+    assign extOp    = is_ori;
+    assign branch   = is_beq;
+    assign aluOp    = {
+        is_ori,
+        (is_beq | is_lui | is_ori),
+        (is_lw | is_sw | is_lui | is_ori)
+    };
+endmodule
+\end{lstlisting}
+根据6位操作码产生九组主控制信号，使用最小项译码与或平面组合输出，其中\texttt{extOp=1}选择零扩展、\texttt{extOp=0}选择符号扩展。
+
+\subsubsection*{\texttt{instr\_decoder.v}}
+\begin{lstlisting}
+`timescale 1ns / 1ps
+
+module instr_decoder (
+    input  wire [31:0] instr,
+    output wire [5:0]  op,
+    output wire [4:0]  rs,
+    output wire [4:0]  rt,
+    output wire [4:0]  rd,
+    output wire [4:0]  shamt,
+    output wire [5:0]  func,
+    output wire [15:0] imm,
+    output wire        regDst,
+    output wire        aluSrc,
+    output wire        regWrite,
+    output wire        memRead,
+    output wire        memWrite,
+    output wire [1:0]  memToReg,
+    output wire        extOp,
+    output wire        branch,
+    output wire [2:0]  aluOp,
+    output wire [2:0]  aluCtrl,
+    output wire        is_nop,
+    output wire        valid_instr
+);
+    assign op    = instr[31:26];
+    assign rs    = instr[25:21];
+    assign rt    = instr[20:16];
+    assign rd    = instr[15:11];
+    assign shamt = instr[10:6];
+    assign func  = instr[5:0];
+    assign imm   = instr[15:0];
+
+    wire raw_regDst, raw_aluSrc, raw_regWrite, raw_memRead, raw_memWrite, raw_extOp, raw_branch;
+    wire [1:0] raw_memToReg;
+    wire [2:0] raw_aluOp, raw_aluCtrl;
+
+    controller u_ctrl (
+        .op       (op),
+        .regDst   (raw_regDst),
+        .aluSrc   (raw_aluSrc),
+        .regWrite (raw_regWrite),
+        .memRead  (raw_memRead),
+        .memWrite (raw_memWrite),
+        .memToReg (raw_memToReg),
+        .extOp    (raw_extOp),
+        .branch   (raw_branch),
+        .aluOp    (raw_aluOp)
+    );
+
+    alu_ctrl u_alu_ctrl (
+        .aluOp   (raw_aluOp),
+        .func    (func),
+        .aluCtrl (raw_aluCtrl)
+    );
+
+    wire is_addu = (op == 6'b000000) && (shamt == 5'b00000) && (func == 6'b100001);
+    wire is_subu = (op == 6'b000000) && (shamt == 5'b00000) && (func == 6'b100011);
+    wire is_ori  = (op == 6'b001101);
+    wire is_lw   = (op == 6'b100011);
+    wire is_sw   = (op == 6'b101011);
+    wire is_beq  = (op == 6'b000100);
+    wire is_lui  = (op == 6'b001111);
+
+    assign is_nop = (instr == 32'h0000_0000);
+    wire active_instr = is_addu | is_subu | is_ori | is_lw | is_sw | is_beq | is_lui;
+    assign valid_instr = active_instr | is_nop;
+
+    // Gate control outputs so nop and unsupported encodings produce no side effects.
+    assign regDst   = active_instr ? raw_regDst   : 1'b0;
+    assign aluSrc   = active_instr ? raw_aluSrc   : 1'b0;
+    assign regWrite = active_instr ? raw_regWrite : 1'b0;
+    assign memRead  = active_instr ? raw_memRead  : 1'b0;
+    assign memWrite = active_instr ? raw_memWrite : 1'b0;
+    assign memToReg = active_instr ? raw_memToReg : 2'b00;
+    assign extOp    = active_instr ? raw_extOp    : 1'b0;
+    assign branch   = active_instr ? raw_branch   : 1'b0;
+    assign aluOp    = active_instr ? raw_aluOp    : 3'b000;
+    assign aluCtrl  = active_instr ? raw_aluCtrl  : 3'b000;
+endmodule
+\end{lstlisting}
+拆分32位MIPS指令各字段并例化两级译码器，同时识别八条合法指令并对\texttt{nop}及非法编码屏蔽写使能和分支控制。
+
+\subsubsection*{\texttt{mips\_alu.v}}
+\begin{lstlisting}
+`timescale 1ns / 1ps
+
+module mips_alu (
+    input  wire [31:0] srcA,
+    input  wire [31:0] srcB,
+    input  wire [2:0]  aluCtrl,
+    output reg  [31:0] aluResult,
+    output wire        zero
+);
+    always @(*) begin
+        case (aluCtrl)
+            3'b000: aluResult = srcA & srcB;
+            3'b001: aluResult = srcA | srcB;
+            3'b010: aluResult = srcA + srcB;
+            3'b011: aluResult = srcA - srcB;
+            3'b111: aluResult = {srcB[15:0], 16'b0};
+            default: aluResult = 32'b0;
+        endcase
+    end
+
+    assign zero = (aluResult == 32'b0);
+endmodule
+\end{lstlisting}
+32位组合ALU，按\texttt{aluCtrl}执行与、或、无符号模加、无符号模减及\texttt{lui}高16位拼接，并输出\texttt{zero}标志。
+
+\subsubsection*{\texttt{mips\_memories.v}}
+\begin{lstlisting}
+`timescale 1ns / 1ps
+
+module imem #(
+    parameter INIT_FILE = "program.hex"
+) (
+    input  wire [5:0]  addr,
+    output wire [31:0] rd
+);
+    reg [31:0] rom [0:63];
+    integer i;
+
+    initial begin
+        for (i = 0; i < 64; i = i + 1) rom[i] = 32'b0;
+        $readmemh(INIT_FILE, rom);
+    end
+
+    assign rd = rom[addr];
+endmodule
+
+module dmem (
+    input  wire        clk,
+    input  wire        rst,
+    input  wire        memRead,
+    input  wire        memWrite,
+    input  wire [31:0] addr,
+    input  wire [31:0] writeData,
+    output wire [31:0] readData
+);
+    reg [31:0] ram [0:63];
+    integer i;
+
+    always @(posedge clk or posedge rst) begin
+        if (rst) begin
+            for (i = 0; i < 64; i = i + 1) ram[i] <= 32'b0;
+        end else if (memWrite) begin
+            ram[addr[7:2]] <= writeData;
+        end
+    end
+
+    assign readData = memRead ? ram[addr[7:2]] : 32'b0;
+endmodule
+\end{lstlisting}
+包含由\texttt{\$readmemh}装入\texttt{program.hex}的64字异步读指令ROM，以及上升沿写入、读使能组合读出的64字数据RAM。
+
+\subsubsection*{\texttt{mips\_single\_cycle.v}}
+\begin{lstlisting}
+`timescale 1ns / 1ps
+
+module mips_single_cycle #(
+    parameter INIT_FILE = "program.hex"
+) (
+    input  wire        clk,
+    input  wire        rst,
+    output reg  [31:0] pc,
+    output wire [31:0] instr,
+    output wire [31:0] aluResult,
+    output wire [31:0] memWriteData,
+    output wire [31:0] wbData,
+    output wire        regWrite,
+    output wire        memWrite,
+    output wire        pcSrc
+);
+    wire [5:0]  op, func;
+    wire [4:0]  rs, rt, rd, shamt;
+    wire [15:0] imm;
+    wire        regDst, aluSrc, memRead, extOp, branch, valid_instr, is_nop, zero;
+    wire [1:0]  memToReg;
+    wire [2:0]  aluOp, aluCtrl;
+
+    wire [31:0] rd1, rd2, extImm, srcB, memReadData, luiImm;
+    wire [4:0]  writeReg;
+    wire [31:0] pcPlus4, pcBranch, pcNext;
+
+    assign pcPlus4  = pc + 32'd4;
+    assign pcBranch = pcPlus4 + {extImm[29:0], 2'b00};
+    assign pcSrc    = branch & zero;
+    assign pcNext   = pcSrc ? pcBranch : pcPlus4;
+
+    always @(posedge clk or posedge rst) begin
+        if (rst) pc <= 32'b0;
+        else     pc <= pcNext;
+    end
+
+    imem #(.INIT_FILE(INIT_FILE)) u_imem (
+        .addr (pc[7:2]),
+        .rd   (instr)
+    );
+
+    instr_decoder u_dec (
+        .instr       (instr),
+        .op          (op),
+        .rs          (rs),
+        .rt          (rt),
+        .rd          (rd),
+        .shamt       (shamt),
+        .func        (func),
+        .imm         (imm),
+        .regDst      (regDst),
+        .aluSrc      (aluSrc),
+        .regWrite    (regWrite),
+        .memRead     (memRead),
+        .memWrite    (memWrite),
+        .memToReg    (memToReg),
+        .extOp       (extOp),
+        .branch      (branch),
+        .aluOp       (aluOp),
+        .aluCtrl     (aluCtrl),
+        .is_nop      (is_nop),
+        .valid_instr (valid_instr)
+    );
+
+    assign writeReg = regDst ? rd : rt;
+
+    reg_file u_rf (
+        .clk (clk),
+        .rst (rst),
+        .we3 (regWrite),
+        .ra1 (rs),
+        .ra2 (rt),
+        .wa3 (writeReg),
+        .wd3 (wbData),
+        .rd1 (rd1),
+        .rd2 (rd2)
+    );
+
+    assign extImm = extOp ? {16'b0, imm} : {{16{imm[15]}}, imm};
+    assign srcB   = aluSrc ? extImm : rd2;
+
+    mips_alu u_alu (
+        .srcA      (rd1),
+        .srcB      (srcB),
+        .aluCtrl   (aluCtrl),
+        .aluResult (aluResult),
+        .zero      (zero)
+    );
+
+    assign memWriteData = rd2;
+
+    dmem u_dmem (
+        .clk       (clk),
+        .rst       (rst),
+        .memRead   (memRead),
+        .memWrite  (memWrite),
+        .addr      (aluResult),
+        .writeData (memWriteData),
+        .readData  (memReadData)
+    );
+
+    assign luiImm = {imm, 16'b0};
+    assign wbData = (memToReg == 2'b10) ? memReadData :
+                    (memToReg == 2'b01) ? luiImm : aluResult;
+endmodule
+\end{lstlisting}
+单周期MIPS处理器顶层，连接PC更新、取指、译码、寄存器堆、立即数扩展、ALU、数据访存及三路写回与分支目标通路。
+
+\subsubsection*{\texttt{reg\_file.v}}
+\begin{lstlisting}
+`timescale 1ns / 1ps
+
+module reg_file (
+    input  wire        clk,
+    input  wire        rst,
+    input  wire        we3,
+    input  wire [4:0]  ra1,
+    input  wire [4:0]  ra2,
+    input  wire [4:0]  wa3,
+    input  wire [31:0] wd3,
+    output wire [31:0] rd1,
+    output wire [31:0] rd2
+);
+    reg [31:0] rf [0:31];
+    integer i;
+
+    always @(posedge clk or posedge rst) begin
+        if (rst) begin
+            for (i = 0; i < 32; i = i + 1) rf[i] <= 32'b0;
+        end else if (we3 && (wa3 != 5'd0)) begin
+            rf[wa3] <= wd3;
+        end
+    end
+
+    assign rd1 = (ra1 == 5'd0) ? 32'b0 : rf[ra1];
+    assign rd2 = (ra2 == 5'd0) ? 32'b0 : rf[ra2];
+endmodule
+\end{lstlisting}
+32$\times$32位寄存器堆，上升沿同步写入非零寄存器，异步复位清零，两读端口组合输出且\texttt{\$0}恒返回0。
+
+\subsection*{自检查测试平台}
+\subsubsection*{\texttt{tb\_alu\_ctrl.v}}
+\begin{lstlisting}
+`timescale 1ns / 1ps
+
+module tb_alu_ctrl;
+    reg  [2:0]  aluOp;
+    reg  [5:0]  func;
+    wire [2:0]  aluCtrl;
+
+    reg  [31:0] srcA, srcB;
+    wire [31:0] aluResult;
+    wire        zero;
+
+    integer i, j, seed = 52799;
+
+    alu_ctrl dut (
+        .aluOp   (aluOp),
+        .func    (func),
+        .aluCtrl (aluCtrl)
+    );
+
+    mips_alu u_alu (
+        .srcA      (srcA),
+        .srcB      (srcB),
+        .aluCtrl   (aluCtrl),
+        .aluResult (aluResult),
+        .zero      (zero)
+    );
+
+    task check_step;
+        input [2:0]  in_aluOp;
+        input [5:0]  in_func;
+        input [31:0] in_a;
+        input [31:0] in_b;
+        reg   [2:0]  exp_ctrl;
+        reg   [31:0] exp_res;
+        begin
+            aluOp = in_aluOp;
+            func  = in_func;
+            srcA  = in_a;
+            srcB  = in_b;
+            #10;
+
+            case (in_aluOp)
+                3'b001: exp_ctrl = 3'b010; // lw/sw
+                3'b010: exp_ctrl = 3'b011; // beq
+                3'b011: exp_ctrl = 3'b111; // lui
+                3'b111: exp_ctrl = 3'b001; // ori
+                3'b000: begin
+                    if (in_func == 6'b100001)      exp_ctrl = 3'b010; // addu
+                    else if (in_func == 6'b100011) exp_ctrl = 3'b011; // subu
+                    else                           exp_ctrl = 3'b000;
+                end
+                default: exp_ctrl = 3'b000;
+            endcase
+
+            case (exp_ctrl)
+                3'b000: exp_res = in_a & in_b;
+                3'b001: exp_res = in_a | in_b;
+                3'b010: exp_res = in_a + in_b;
+                3'b011: exp_res = in_a - in_b;
+                3'b111: exp_res = {in_b[15:0], 16'b0};
+                default: exp_res = 32'b0;
+            endcase
+
+            if (aluCtrl !== exp_ctrl)
+                $fatal(1, "aluCtrl mismatch aluOp=%b func=%b got=%b exp=%b", in_aluOp, in_func, aluCtrl, exp_ctrl);
+            if (aluResult !== exp_res || zero !== (exp_res == 32'b0))
+                $fatal(1, "ALU mismatch ctrl=%b a=%h b=%h got=%h exp=%h", aluCtrl, in_a, in_b, aluResult, exp_res);
+        end
+    endtask
+
+    initial begin
+        // Directed waveform sequence (0..80 ns)
+        check_step(3'b001, 6'b000000, 32'h00000010, 32'h00000004); // lw
+        check_step(3'b001, 6'b000000, 32'h00000010, 32'hfffffffc); // sw negative offset
+        check_step(3'b010, 6'b000000, 32'h00000005, 32'h00000005); // beq equal
+        check_step(3'b011, 6'b000000, 32'h00000000, 32'h00001234); // lui
+        check_step(3'b111, 6'b000000, 32'h12340000, 32'h00008678); // ori
+        check_step(3'b000, 6'b100001, 32'h7fffffff, 32'h00000001); // addu wrap
+        check_step(3'b000, 6'b100011, 32'h00000000, 32'h00000001); // subu borrow
+        check_step(3'b000, 6'b000000, 32'h12345678, 32'h00000000); // nop/other
+
+        // Exhaustive 512 (aluOp, func) combinations
+        for (i = 0; i < 8; i = i + 1) begin
+            for (j = 0; j < 64; j = j + 1) begin
+                check_step(i[2:0], j[5:0], 32'h13579bdf, 32'h2468ace0);
+            end
+        end
+
+        // Additional directed wrap and 1000 random operand checks
+        check_step(3'b000, 6'b100001, 32'hffffffff, 32'h00000001);
+        for (i = 0; i < 1000; i = i + 1) begin
+            srcA = $random(seed);
+            srcB = $random(seed);
+            case (i % 6)
+                0: check_step(3'b000, 6'b100001, srcA, srcB);
+                1: check_step(3'b000, 6'b100011, srcA, srcB);
+                2: check_step(3'b111, 6'b000000, srcA, srcB);
+                3: check_step(3'b001, 6'b000000, srcA, srcB);
+                4: check_step(3'b010, 6'b000000, srcA, srcB);
+                default: check_step(3'b011, 6'b000000, srcA, srcB);
+            endcase
+        end
+
+        $display("PASS tb_alu_ctrl: 8 directed + 512 exhaustive (aluOp,func) + 1000 random ALU checks");
+        $finish;
+    end
+endmodule
+\end{lstlisting}
+先验证8个典型运算与\texttt{nop}波形，再穷举全部512种\texttt{(aluOp, func)}组合并执行1000组固定种子随机ALU运算核对。
+
+\subsubsection*{\texttt{tb\_controller.v}}
+\begin{lstlisting}
+`timescale 1ns / 1ps
+
+module tb_controller;
+    reg  [5:0] op;
+    wire       regDst, aluSrc, regWrite, memRead, memWrite, extOp, branch;
+    wire [1:0] memToReg;
+    wire [2:0] aluOp;
+
+    integer i;
+
+    controller dut (
+        .op       (op),
+        .regDst   (regDst),
+        .aluSrc   (aluSrc),
+        .regWrite (regWrite),
+        .memRead  (memRead),
+        .memWrite (memWrite),
+        .memToReg (memToReg),
+        .extOp    (extOp),
+        .branch   (branch),
+        .aluOp    (aluOp)
+    );
+
+    task check_op;
+        input [5:0] opcode;
+        reg exp_regDst, exp_aluSrc, exp_regWrite, exp_memRead, exp_memWrite, exp_extOp, exp_branch;
+        reg [1:0] exp_memToReg;
+        reg [2:0] exp_aluOp;
+        begin
+            op = opcode;
+            #10;
+            exp_regDst   = 1'b0;
+            exp_aluSrc   = 1'b0;
+            exp_regWrite = 1'b0;
+            exp_memRead  = 1'b0;
+            exp_memWrite = 1'b0;
+            exp_memToReg = 2'b00;
+            exp_extOp    = 1'b0;
+            exp_branch   = 1'b0;
+            exp_aluOp    = 3'b000;
+            case (opcode)
+                6'b000000: begin // R-type
+                    exp_regDst = 1'b1; exp_regWrite = 1'b1; exp_aluOp = 3'b000;
+                end
+                6'b100011: begin // lw
+                    exp_aluSrc = 1'b1; exp_regWrite = 1'b1; exp_memRead = 1'b1;
+                    exp_memToReg = 2'b10; exp_aluOp = 3'b001;
+                end
+                6'b101011: begin // sw
+                    exp_aluSrc = 1'b1; exp_memWrite = 1'b1; exp_aluOp = 3'b001;
+                end
+                6'b000100: begin // beq
+                    exp_branch = 1'b1; exp_aluOp = 3'b010;
+                end
+                6'b001111: begin // lui
+                    exp_regWrite = 1'b1; exp_memToReg = 2'b01; exp_aluOp = 3'b011;
+                end
+                6'b001101: begin // ori
+                    exp_aluSrc = 1'b1; exp_regWrite = 1'b1; exp_extOp = 1'b1; exp_aluOp = 3'b111;
+                end
+                default: ;
+            endcase
+            if ({regDst, aluSrc, regWrite, memRead, memWrite, memToReg, extOp, branch, aluOp} !==
+                {exp_regDst, exp_aluSrc, exp_regWrite, exp_memRead, exp_memWrite, exp_memToReg, exp_extOp, exp_branch, exp_aluOp}) begin
+                $fatal(1, "controller mismatch op=%b", opcode);
+            end
+        end
+    endtask
+
+    initial begin
+        check_op(6'b000000); // R
+        check_op(6'b100011); // lw
+        check_op(6'b101011); // sw
+        check_op(6'b000100); // beq
+        check_op(6'b001111); // lui
+        check_op(6'b001101); // ori
+        check_op(6'b001000); // addi (unsupported)
+        check_op(6'b000010); // j (unsupported)
+
+        for (i = 0; i < 64; i = i + 1) begin
+            check_op(i[5:0]);
+        end
+
+        $display("PASS tb_controller: 8 directed + all 64 opcodes verified");
+        $finish;
+    end
+endmodule
+\end{lstlisting}
+先执行8个定向激励产生可读波形，再穷举全部64种6位操作码并核对控制向量。
+
+\subsubsection*{\texttt{tb\_instr\_decoder.v}}
+\begin{lstlisting}
+`timescale 1ns / 1ps
+
+module tb_instr_decoder;
+    reg  [31:0] instr;
+    wire [5:0]  op, func;
+    wire [4:0]  rs, rt, rd, shamt;
+    wire [15:0] imm;
+    wire        regDst, aluSrc, regWrite, memRead, memWrite, extOp, branch, is_nop, valid_instr;
+    wire [1:0]  memToReg;
+    wire [2:0]  aluOp, aluCtrl;
+
+    integer i, seed = 20261205;
+
+    instr_decoder dut (
+        .instr       (instr),
+        .op          (op),
+        .rs          (rs),
+        .rt          (rt),
+        .rd          (rd),
+        .shamt       (shamt),
+        .func        (func),
+        .imm         (imm),
+        .regDst      (regDst),
+        .aluSrc      (aluSrc),
+        .regWrite    (regWrite),
+        .memRead     (memRead),
+        .memWrite    (memWrite),
+        .memToReg    (memToReg),
+        .extOp       (extOp),
+        .branch      (branch),
+        .aluOp       (aluOp),
+        .aluCtrl     (aluCtrl),
+        .is_nop      (is_nop),
+        .valid_instr (valid_instr)
+    );
+
+    task check_instr;
+        input [31:0] word;
+        reg [5:0]  e_op, e_func;
+        reg [4:0]  e_rs, e_rt, e_rd, e_shamt;
+        reg [15:0] e_imm;
+        reg        e_regDst, e_aluSrc, e_regWrite, e_memRead, e_memWrite, e_extOp, e_branch;
+        reg        e_is_nop, e_valid;
+        reg [1:0]  e_memToReg;
+        reg [2:0]  e_aluOp, e_aluCtrl;
+        begin
+            instr = word;
+            #10;
+            e_op    = word[31:26];
+            e_rs    = word[25:21];
+            e_rt    = word[20:16];
+            e_rd    = word[15:11];
+            e_shamt = word[10:6];
+            e_func  = word[5:0];
+            e_imm   = word[15:0];
+
+            e_regDst   = 1'b0; e_aluSrc = 1'b0; e_regWrite = 1'b0;
+            e_memRead  = 1'b0; e_memWrite = 1'b0; e_memToReg = 2'b00;
+            e_extOp    = 1'b0; e_branch = 1'b0;
+            e_aluOp    = 3'b000; e_aluCtrl = 3'b000;
+            e_is_nop   = (word == 32'h0000_0000);
+            e_valid    = e_is_nop;
+
+            if (e_op == 6'b000000 && e_shamt == 5'b00000 && e_func == 6'b100001) begin
+                e_regDst = 1'b1; e_regWrite = 1'b1; e_aluOp = 3'b000; e_aluCtrl = 3'b010; e_valid = 1'b1;
+            end else if (e_op == 6'b000000 && e_shamt == 5'b00000 && e_func == 6'b100011) begin
+                e_regDst = 1'b1; e_regWrite = 1'b1; e_aluOp = 3'b000; e_aluCtrl = 3'b011; e_valid = 1'b1;
+            end else if (e_op == 6'b001101) begin
+                e_aluSrc = 1'b1; e_regWrite = 1'b1; e_extOp = 1'b1; e_aluOp = 3'b111; e_aluCtrl = 3'b001; e_valid = 1'b1;
+            end else if (e_op == 6'b100011) begin
+                e_aluSrc = 1'b1; e_regWrite = 1'b1; e_memRead = 1'b1; e_memToReg = 2'b10; e_aluOp = 3'b001; e_aluCtrl = 3'b010; e_valid = 1'b1;
+            end else if (e_op == 6'b101011) begin
+                e_aluSrc = 1'b1; e_memWrite = 1'b1; e_aluOp = 3'b001; e_aluCtrl = 3'b010; e_valid = 1'b1;
+            end else if (e_op == 6'b000100) begin
+                e_branch = 1'b1; e_aluOp = 3'b010; e_aluCtrl = 3'b011; e_valid = 1'b1;
+            end else if (e_op == 6'b001111) begin
+                e_regWrite = 1'b1; e_memToReg = 2'b01; e_aluOp = 3'b011; e_aluCtrl = 3'b111; e_valid = 1'b1;
+            end
+
+            if ({op, rs, rt, rd, shamt, func, imm} !== {e_op, e_rs, e_rt, e_rd, e_shamt, e_func, e_imm})
+                $fatal(1, "field split mismatch instr=%h", word);
+            if ({regDst, aluSrc, regWrite, memRead, memWrite, memToReg, extOp, branch, aluOp, aluCtrl, is_nop, valid_instr} !==
+                {e_regDst, e_aluSrc, e_regWrite, e_memRead, e_memWrite, e_memToReg, e_extOp, e_branch, e_aluOp, e_aluCtrl, e_is_nop, e_valid})
+                $fatal(1, "decode mismatch instr=%h", word);
+        end
+    endtask
+
+    initial begin
+        // Directed waveform sequence (0..100 ns)
+        check_instr(32'h00000000); // nop
+        check_instr(32'h3c011234); // lui $1, 0x1234
+        check_instr(32'h34218678); // ori $1, $1, 0x8678
+        check_instr(32'h00432021); // addu $4, $2, $3
+        check_instr(32'h00812823); // subu $5, $4, $1
+        check_instr(32'hacc10004); // sw $1, 4($6)
+        check_instr(32'h8cc70004); // lw $7, 4($6)
+        check_instr(32'h11200002); // beq $9, $0, 2
+        check_instr(32'h00020840); // sll $1, $2, 4 (unsupported R-type)
+        check_instr(32'h20010005); // addi $1, $0, 5 (unsupported I-type)
+
+        // Edge encodings: non-zero nop-like word and non-zero shamt R-type
+        check_instr(32'h00200000);
+        check_instr(32'h00432061);
+
+        for (i = 0; i < 64; i = i + 1) begin
+            check_instr({i[5:0], 26'h0221821});
+            check_instr({6'b000000, 5'd2, 5'd3, 5'd1, 5'd0, i[5:0]});
+        end
+        for (i = 0; i < 32; i = i + 1) begin
+            check_instr({6'b000000, 5'd2, 5'd3, 5'd1, i[4:0], 6'b100001});
+            check_instr({6'b000000, 5'd2, 5'd3, 5'd1, i[4:0], 6'b100011});
+        end
+        for (i = 0; i < 2000; i = i + 1) begin
+            check_instr($random(seed));
+        end
+
+        $display("PASS tb_instr_decoder: 10 directed + opcode/func/shamt sweeps + 2000 random 32-bit instructions");
+        $finish;
+    end
+endmodule
+\end{lstlisting}
+检查10条定向指令、全操作码/函数码/移位量边界以及2000条随机32位指令，确认\texttt{nop}与非法编码被正确门控。
+
+\subsubsection*{\texttt{tb\_mips\_single\_cycle.v}}
+\begin{lstlisting}
+`timescale 1ns / 1ps
+
+module tb_mips_single_cycle;
+    reg         clk = 1'b0;
+    reg         rst;
+    wire [31:0] pc, instr, aluResult, memWriteData, wbData;
+    wire        regWrite, memWrite, pcSrc;
+
+    // Scalar observation wires for clean waveform probing
+    wire [31:0] r9_cnt  = dut.u_rf.rf[9];
+    wire [31:0] r10_sum = dut.u_rf.rf[10];
+
+    mips_single_cycle #(.INIT_FILE("program.hex")) dut (
+        .clk          (clk),
+        .rst          (rst),
+        .pc           (pc),
+        .instr        (instr),
+        .aluResult    (aluResult),
+        .memWriteData (memWriteData),
+        .wbData       (wbData),
+        .regWrite     (regWrite),
+        .memWrite     (memWrite),
+        .pcSrc        (pcSrc)
+    );
+
+    always #5 clk = ~clk;
+
+    // Independent cycle-accurate golden architectural model
+    reg [31:0] ref_rom  [0:63];
+    reg [31:0] ref_rf   [0:31];
+    reg [31:0] ref_dmem [0:63];
+    reg [31:0] ref_pc;
+    integer    cyc, k;
+
+    reg [5:0]  m_op, m_func;
+    reg [4:0]  m_rs, m_rt, m_rd, m_shamt, m_wa;
+    reg [15:0] m_imm;
+    reg [31:0] m_ext, m_a, m_b, m_alu, m_wb, m_next_pc;
+    reg        m_we, m_mw, m_pcsrc;
+
+    task check_state;
+        begin
+            if (pc !== ref_pc) $fatal(1, "PC mismatch got=%h exp=%h", pc, ref_pc);
+            if (instr !== ref_rom[ref_pc[7:2]]) $fatal(1, "instr mismatch pc=%h", ref_pc);
+            for (k = 0; k < 32; k = k + 1) begin
+                if (dut.u_rf.rf[k] !== ref_rf[k])
+                    $fatal(1, "rf[%0d] mismatch got=%h exp=%h", k, dut.u_rf.rf[k], ref_rf[k]);
+            end
+            for (k = 0; k < 64; k = k + 1) begin
+                if (dut.u_dmem.ram[k] !== ref_dmem[k])
+                    $fatal(1, "dmem[%0d] mismatch got=%h exp=%h", k, dut.u_dmem.ram[k], ref_dmem[k]);
+            end
+        end
+    endtask
+
+    task eval_and_step;
+        reg [31:0] word;
+        begin
+            word    = ref_rom[ref_pc[7:2]];
+            m_op    = word[31:26];
+            m_rs    = word[25:21];
+            m_rt    = word[20:16];
+            m_rd    = word[15:11];
+            m_shamt = word[10:6];
+            m_func  = word[5:0];
+            m_imm   = word[15:0];
+
+            m_a     = (m_rs == 5'd0) ? 32'b0 : ref_rf[m_rs];
+            m_b     = (m_rt == 5'd0) ? 32'b0 : ref_rf[m_rt];
+            m_we    = 1'b0;
+            m_mw    = 1'b0;
+            m_pcsrc = 1'b0;
+            m_wa    = m_rt;
+            m_alu   = 32'b0;
+            m_wb    = 32'b0;
+            m_ext   = {{16{m_imm[15]}}, m_imm};
+
+            if (m_op == 6'b000000 && m_shamt == 5'b00000 && m_func == 6'b100001) begin // addu
+                m_alu = m_a + m_b; m_wb = m_alu; m_wa = m_rd; m_we = 1'b1;
+            end else if (m_op == 6'b000000 && m_shamt == 5'b00000 && m_func == 6'b100011) begin // subu
+                m_alu = m_a - m_b; m_wb = m_alu; m_wa = m_rd; m_we = 1'b1;
+            end else if (m_op == 6'b001101) begin // ori
+                m_ext = {16'b0, m_imm};
+                m_alu = m_a | m_ext; m_wb = m_alu; m_wa = m_rt; m_we = 1'b1;
+            end else if (m_op == 6'b100011) begin // lw
+                m_alu = m_a + m_ext; m_wb = ref_dmem[m_alu[7:2]]; m_wa = m_rt; m_we = 1'b1;
+            end else if (m_op == 6'b101011) begin // sw
+                m_alu = m_a + m_ext; m_wb = m_alu; m_mw = 1'b1;
+            end else if (m_op == 6'b000100) begin // beq
+                m_alu = m_a - m_b; m_wb = m_alu; m_pcsrc = (m_alu == 32'b0);
+            end else if (m_op == 6'b001111) begin // lui
+                m_alu = {m_b[15:0], 16'b0}; m_wb = {m_imm, 16'b0}; m_wa = m_rt; m_we = 1'b1;
+            end
+
+            m_next_pc = m_pcsrc ? (ref_pc + 32'd4 + {m_ext[29:0], 2'b00}) : (ref_pc + 32'd4);
+
+            #1;
+            check_state;
+            if (regWrite !== m_we || memWrite !== m_mw || pcSrc !== m_pcsrc)
+                $fatal(1, "control mismatch at pc=%h", ref_pc);
+            if (aluResult !== m_alu || memWriteData !== m_b || wbData !== m_wb)
+                $fatal(1, "datapath mismatch at pc=%h", ref_pc);
+
+            @(posedge clk);
+            if (m_we && m_wa != 5'd0) ref_rf[m_wa] = m_wb;
+            if (m_mw) ref_dmem[m_alu[7:2]] = m_b;
+            ref_pc = m_next_pc;
+            #1;
+            check_state;
+            @(negedge clk);
+        end
+    endtask
+
+    initial begin
+        for (k = 0; k < 64; k = k + 1) begin
+            ref_rom[k]  = 32'b0;
+            ref_dmem[k] = 32'b0;
+        end
+        for (k = 0; k < 32; k = k + 1) ref_rf[k] = 32'b0;
+        $readmemh("program.hex", ref_rom);
+        ref_pc = 32'b0;
+
+        rst = 1'b1;
+        #1;
+        check_state;
+        @(negedge clk);
+        rst = 1'b0;
+
+        for (cyc = 0; cyc < 30; cyc = cyc + 1) begin
+            eval_and_step;
+        end
+
+        if (ref_rf[0]  !== 32'h00000000) $fatal(1, "$0 altered");
+        if (ref_rf[1]  !== 32'h12348678) $fatal(1, "$1 mismatch");
+        if (ref_rf[2]  !== 32'h7fffffff) $fatal(1, "$2 mismatch");
+        if (ref_rf[4]  !== 32'h80000000) $fatal(1, "$4 addu wrap mismatch");
+        if (ref_rf[5]  !== 32'h6dcb7988) $fatal(1, "$5 subu mismatch");
+        if (ref_rf[7]  !== 32'h12348678) $fatal(1, "$7 lw(+4) mismatch");
+        if (ref_rf[8]  !== 32'h6dcb7988) $fatal(1, "$8 lw(-4) mismatch");
+        if (ref_rf[9]  !== 32'h00000000) $fatal(1, "$9 loop end mismatch");
+        if (ref_rf[10] !== 32'h00000006) $fatal(1, "$10 loop sum mismatch");
+        if (ref_rf[11] !== 32'h00000000) $fatal(1, "$11 branch skip failed");
+        if (ref_dmem[3] !== 32'h6dcb7988) $fatal(1, "dmem[3] mismatch");
+        if (ref_dmem[5] !== 32'h12348678) $fatal(1, "dmem[5] mismatch");
+        if (ref_dmem[6] !== 32'h00000006) $fatal(1, "dmem[6] mismatch");
+
+        $display("PASS tb_mips_single_cycle: 30 cycles, all 8 instructions (addu/subu/ori/lw/sw/beq/lui/nop) and architectural state verified");
+        $finish;
+    end
+endmodule
+\end{lstlisting}
+搭建独立周期精确参考模型，复位后连续运行30个周期，在每个上升沿前后核对PC、指令、控制信号及全部寄存器与数据内存状态。
+
+\subsection*{指令存储器测试程序（\texttt{program.hex}）}
+\begin{lstlisting}[language={}]
+3c011234
+34218678
+3c027fff
+3442ffff
+34030001
+00432021
+00812823
+00000000
+00220021
+34060010
+acc10004
+acc5fffc
+8cc70004
+8cc8fffc
+34090003
+340a0000
+01495021
+01234823
+11200002
+1000fffc
+340bdead
+acca0008
+00000000
+00000000
+00000000
+00000000
+00000000
+00000000
+00000000
+00000000
+00000000
+00000000
+00000000
+00000000
+00000000
+00000000
+00000000
+00000000
+00000000
+00000000
+00000000
+00000000
+00000000
+00000000
+00000000
+00000000
+00000000
+00000000
+00000000
+00000000
+00000000
+00000000
+00000000
+00000000
+00000000
+00000000
+00000000
+00000000
+00000000
+00000000
+00000000
+00000000
+00000000
+00000000
+\end{lstlisting}
+上述64行32位十六进制机器码按字地址0至63顺序装入指令ROM。前22字依次测试\texttt{lui}、高16位为1的\texttt{ori}零扩展、\texttt{addu}无符号溢出环绕、\texttt{subu}、\texttt{nop}、\texttt{\$0}写屏蔽、正负偏移\texttt{sw}/\texttt{lw}以及包含后向回跳与前向跳出条件的\texttt{beq}计数循环，后42字以空指令填充整个ROM空间。
+
+\end{document}
