@@ -264,6 +264,71 @@ def page_replace(pages, frames=3, algorithm="FIFO", seed=42) -> dict:
     return result
 
 
+def normalize_jobs(jobs: list[dict]) -> list[dict]:
+    seen_ids = set()
+    result = []
+    if not isinstance(jobs, (list, tuple)) or not 1 <= len(jobs) <= 12:
+        raise ValueError("invalid jobs")
+
+    for idx, job in enumerate(jobs):
+        j_id, j_arrival = (
+            job.get("id"),
+            integer(job.get("arrival"), 0, 50, "arrival"),
+        )
+
+        # validate j_id
+        if (
+            not isinstance(j_id, str)
+            or not 1 <= len(j_id) <= 12
+            or j_id == "IDLE"
+            or j_id in seen_ids
+        ):
+            raise ValueError(f"invalid j_id {j_id}")
+
+        # validate burst or bursts
+        bursts = []
+        has_b, has_bs = "burst" in job, "bursts" in job
+        if has_b == has_bs:
+            raise ValueError("either burst or bursts should be provided")
+
+        if has_b:
+            bursts = [integer(job["burst"], 1, 30, "burst")]
+        else:
+            raw_bursts = job["bursts"]
+            if (
+                not isinstance(raw_bursts, (list, tuple))
+                or len(raw_bursts) % 2 == 0
+                or not 1 <= len(raw_bursts) <= 9
+            ):
+                raise ValueError(
+                    "length of burst must be odd number between 1 and 9 inclusive"
+                )
+            bursts = [integer(x, 1, 30, "burst") for x in raw_bursts]
+
+        if sum(bursts) > 90:
+            raise ValueError("total burst time must be <= 90")
+
+        seen_ids.add(j_id)
+        result.append(
+            {
+                "id": j_id,
+                "arrival": j_arrival,
+                "idx": idx,
+                "bursts": bursts,
+                "stage": 0,  # even stage = CPU, odd stage = IO
+                "rem": bursts[0],
+                "first_run": None,
+                "completion": None,
+                "cpu_time": 0,
+                "io_time": 0,
+                "waiting": 0,
+                "cur_ready_wait": 0,
+                "max_ready_wait": 0,
+            }
+        )
+    return result
+
+
 def scheduler(jobs, algorithm="RR", quantum=2, boost_interval=20) -> dict:
     """【TODO A2】单CPU离散tick调度：FCFS/SJF/RR基础，MLFQ进阶。
 
@@ -283,7 +348,164 @@ def scheduler(jobs, algorithm="RR", quantum=2, boost_interval=20) -> dict:
     integer(quantum, 1, 10, "quantum")
     integer(boost_interval, 0, 100, "boost_interval")
     # TODO：校验输入，维护pending/ready/running/blocked/done，生成轨迹和指标。
-    raise StudentTaskPending("A2", "students/algorithms.py:scheduler")
+
+    # validate algorithm
+    if algorithm == "MLFQ":
+        raise StudentTaskPending("A2", "students/algorithms.py:scheduler:MLFQ")
+    if algorithm not in {"FCFS", "SJF", "RR"}:
+        raise ValueError("unsupported algorithm")
+
+    # normalize the jobs input
+    job_states = normalize_jobs(jobs)
+
+    pending, ready, blocked, done = (
+        job_states[:],
+        [],
+        [],
+        [],
+    )  # updating elements will affect job_states
+    running = None
+    preempted = None
+    slice_used = 0
+    timeline = (
+        []
+    )  # e.g. [{"id": "IDLE", "start": 0, "end": 2}, {"id": "A", "start": 2, "end": 3}]
+
+    events = (
+        []
+    )  # [{"tick": t, "event": "arrive" | "dispatch" | "preempt" | "io_start" | "io_done" | "complete", "id": j["id"]}, ...]
+
+    for t in range(2000):
+        if len(done) == len(job_states):
+            break
+
+        # update status, we will update time when performing [t, t+1)
+        # pending -> ready
+
+        new_pending = []
+        for j in pending:
+            if j["arrival"] == t:
+                ready.append(j)
+                events.append({"tick": t, "event": "arrive", "id": j["id"]})
+            else:
+                new_pending.append(j)
+        pending = new_pending
+
+        # blocked -> ready
+        new_blocked = []
+        for j in blocked:
+            if j["rem"] == 0:
+                j["stage"] += 1
+                j["rem"] = j["bursts"][j["stage"]]
+                ready.append(j)
+                events.append({"tick": t, "event": "io_done", "id": j["id"]})
+            else:
+                new_blocked.append(j)
+        blocked = new_blocked
+
+        # RR: preempted -> ready
+        if algorithm == "RR" and preempted:
+            ready.append(preempted)
+            preempted = None
+
+        # choose which job to run next if running is None
+        if not running and ready:
+            if algorithm == "SJF":
+                ready = sorted(ready, key=lambda j: (j["rem"], j["arrival"], j["idx"]))
+            running = ready.pop(0)
+
+            slice_used = 0
+            if running["first_run"] is None:
+                running["first_run"] = t
+            running["cur_ready_wait"] = 0
+            events.append({"tick": t, "event": "dispatch", "id": running["id"]})
+
+        # perform [t, t+1)
+
+        # update timeline
+        label = running["id"] if running else "IDLE"
+        if timeline and label == timeline[-1]["id"]:
+            timeline[-1]["end"] = t + 1
+        else:
+            timeline.append({"id": label, "start": t, "end": t + 1})
+
+        # update timers
+        slice_used += 1
+
+        for j in ready:
+            j["waiting"] += 1
+            j["cur_ready_wait"] += 1
+            j["max_ready_wait"] = max(j["max_ready_wait"], j["cur_ready_wait"])
+
+        for j in blocked:
+            j["io_time"] += 1
+            j["rem"] -= 1
+
+        if running:
+            running["cpu_time"] += 1
+            running["rem"] -= 1
+
+            # current rem finishes
+            if running["rem"] == 0:
+                if (
+                    running["stage"] == len(running["bursts"]) - 1
+                ):  # reaches the end of bursts, no more burst duration
+                    running["completion"] = t + 1
+                    done.append(running)
+                    events.append(
+                        {"tick": t + 1, "event": "complete", "id": running["id"]}
+                    )
+                    running = None
+                else:
+                    running["stage"] += 1
+                    running["rem"] = running["bursts"][running["stage"]]
+                    blocked.append(running)
+                    events.append(
+                        {"tick": t + 1, "event": "io_start", "id": running["id"]}
+                    )
+                    running = None
+
+            elif algorithm == "RR" and slice_used == quantum:
+                preempted = running
+                events.append({"tick": t + 1, "event": "preempt", "id": running["id"]})
+                running = None
+
+    total_time = timeline[-1]["end"] if timeline else 0
+
+    job_metrics = [
+        {
+            "id": j["id"],
+            "arrival": j["arrival"],
+            "completion": j["completion"],
+            "turnaround": j["completion"] - j["arrival"],
+            "waiting": j["waiting"],
+            "response": j["first_run"] - j["arrival"],
+            "cpu_time": j["cpu_time"],
+            "io_time": j["io_time"],
+            "max_ready_wait": j["max_ready_wait"],
+        }
+        for j in job_states  # preserves original input order
+    ]
+
+    n = len(job_metrics)
+    return {
+        "algorithm": algorithm,
+        "timeline": timeline,
+        "jobs": job_metrics,
+        "events": events,
+        "mean_waiting": sum(j["waiting"] for j in job_metrics) / n,
+        "mean_response": sum(j["response"] for j in job_metrics) / n,
+        "mean_turnaround": sum(j["turnaround"] for j in job_metrics) / n,
+        "cpu_utilization": (
+            sum(j["cpu_time"] for j in job_metrics) / total_time
+            if total_time > 0
+            else 0.0
+        ),
+        "assumptions": [
+            "Single-CPU discrete-tick simulation; context switch overhead is modeled as 0.",
+            "Finite synthetic workload comparison only; does not prove absence of starvation.",
+        ],
+    }
 
 
 def normalize_ops(ops_raw) -> list[dict]:
@@ -495,46 +717,27 @@ def disk_allocate(
 
 
 if __name__ == "__main__":
-    disk = [None, None, "B", "B", None, None, None]
-    print(normalize_ops(DISK_OPS))
-    print(pick_block("contiguous", disk, 3, 4096))
-    print(pick_block("linked", disk, 5, 4096))
-    print(pick_block("indexed", disk, 4, 4096))
-
     import json
+
+    jobs: list = list(JOBS)
+
+    jobs.extend(
+        [
+            {
+                "id": "D",
+                "arrival": 3,
+                "bursts": [1, 5, 6],
+            },
+            {
+                "id": "E",
+                "arrival": 0,
+                "burst": 1,
+            },
+        ]
+    )
 
     with open(
         "/home/rin/Local/Github/XJTU-Labs/Operating-System/src/students/result.json",
         "w",
     ) as file:
-        file.write(
-            json.dumps(
-                disk_allocate(
-                    operations=(
-                        [
-                            {
-                                "action": "create",
-                                "name": "A",
-                                "size_bytes": 4096 * 12 - 5,
-                            },
-                            {
-                                "action": "create",
-                                "name": "B",
-                                "size_bytes": 4096 * 12 - 3,
-                            },
-                            {
-                                "action": "delete",
-                                "name": "B",
-                                "size_bytes": 4096,
-                            },
-                            {
-                                "action": "create",
-                                "name": "C",
-                                "size_bytes": 1024,
-                            },
-                        ]
-                    )
-                ),
-                indent=2,
-            )
-        )
+        file.write(json.dumps(scheduler(jobs), indent=2))
