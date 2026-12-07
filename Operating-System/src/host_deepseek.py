@@ -1,5 +1,8 @@
 import os
 import json
+import argparse
+import sys
+from pathlib import Path
 
 from dotenv import load_dotenv
 from openai import AsyncOpenAI
@@ -10,6 +13,8 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 from validate_lab import value_of
+from mcp_bridge import execute_tool
+from host import SYSTEM
 
 load_dotenv()
 
@@ -19,30 +24,6 @@ llm_client = AsyncOpenAI(
     base_url="https://api.deepseek.com",
     api_key=api_key,
 )
-
-time_tool: FunctionToolParam = {
-    "type": "function",
-    "name": "get_time",
-    "description": "Read the current UTC time from the openEuler lab machine.",
-    "parameters": {
-        "type": "object",
-        "properties": {},
-        "additionalProperties": False,
-    },
-    "strict": False,
-}
-
-tools: list[FunctionToolParam] = [time_tool]
-
-input: ResponseInputParam = [
-    {
-        "role": "user",
-        "content": (
-            "What is the current UTC time on my openEuler lab machine? "
-            "Use get_time tool to obtain it."
-        ),
-    },
-]
 
 
 async def main():
@@ -62,82 +43,108 @@ async def main():
         async with ClientSession(r, w) as s:
             await s.initialize()
 
-            response = await llm_client.responses.create(
-                model="deepseek-flash",
-                input=input,
-                tools=tools,
-                tool_choice="auto",
-            )
+            listed = await s.list_tools()
+            tools: list[FunctionToolParam] = []
+            definitions = {}
 
-            history = []
-            history.extend(input)
-            history.extend(response.output)
-            trace = []
-
-            for item in response.output:
-                if item.type != "function_call":
-                    continue
-                if item.name != "get_time":
-                    raise ValueError(f"Unexpected function call: {item.name}")
-
-                arguments = json.loads(item.arguments)
-
-                if arguments != {}:
-                    raise ValueError("get_time accepts no arguments")
-
-                mcp_reply = await s.call_tool(item.name, arguments)
-
-                if mcp_reply.isError:
-                    raise RuntimeError("MCP reported a tool execution error.")
-
-                value = value_of(mcp_reply)
-                if not value.get("ok"):
-                    raise RuntimeError(f"Tool failed: {value.get('error')}")
-
-                history.append(
+            for t in listed.tools:
+                schema = dict(t.inputSchema)
+                schema["additionalProperties"] = False
+                tools.append(
                     {
-                        "type": "function_call_output",
-                        "call_id": item.call_id,
-                        "output": json.dumps(value),
+                        "type": "function",
+                        "name": t.name,
+                        "description": t.description or "",
+                        "parameters": schema,
+                        "strict": False,
                     }
                 )
+                definitions[t.name] = {"name": t.name, "parameters": schema}
 
-                trace.append(
-                    {
-                        "call_id": item.call_id,
-                        "name": item.name,
-                        "arguments": arguments,
-                        "result": value,
-                    }
+            history: list = [
+                {"role": "system", "content": SYSTEM},
+                {"role": "user", "content": args.question},
+            ]
+            trace, usage_log, known_pids = [], [], set()
+            answer, status = "", "incomplete"
+
+            for round_num in range(1, args.max_rounds + 1):
+                response = await llm_client.responses.create(
+                    model="deepseek-flash",
+                    input=history,
+                    tools=tools,
+                    tool_choice="auto",
                 )
+                if response.usage:
+                    usage_log.append(response.usage.model_dump(mode="json"))
+                history.extend(response.output)
 
-            if not trace:
-                raise RuntimeError("The model did not request a tool")
+                calls = [
+                    item for item in response.output if item.type == "function_call"
+                ]
+                if not calls:
+                    answer = response.output_text.strip()
+                    status = (
+                        "completed"
+                        if trace and all(t["result"].get("ok") for t in trace)
+                        else "partial"
+                    )
+                    break
 
-            final_response = await llm_client.responses.create(
-                model="deepseek-flash",
-                input=history,
-                tools=tools,
-                tool_choice="none",
+                for item in calls:
+                    bridge_call = {
+                        "type": "function",
+                        "function": {"name": item.name, "arguments": item.arguments},
+                    }
+                    value = await execute_tool(
+                        s, bridge_call, definitions, 16384, known_pids
+                    )
+                    print(
+                        f"[round {round_num}] MCP {item.name}: ok={value.get('ok')} error={value.get('error')}",
+                        file=sys.stderr,
+                    )
+                    trace.append(
+                        {
+                            "round": round_num,
+                            "tool_call_id": item.call_id,
+                            "tool": item.name,
+                            "arguments": item.arguments,
+                            "result": value,
+                        }
+                    )
+                    history.append(
+                        {
+                            "type": "function_call_output",
+                            "call_id": item.call_id,
+                            "output": json.dumps(value, ensure_ascii=False),
+                        }
+                    )
+
+            out_path = Path(args.output)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            report = {
+                "mode": "cloud_llm_real_mcp",
+                "model_requests": len(usage_log),
+                "model_usage": usage_log,
+                "question": args.question,
+                "model": "deepseek-flash",
+                "status": status,
+                "tool_calls": len(trace),
+                "usage": usage_log,
+                "trace": trace,
+                "answer": answer,
+            }
+            out_path.write_text(
+                json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
             )
-
-            if not final_response.output_text.strip():
-                raise RuntimeError("The model returned no final answer")
-
-            # print(
-            #     json.dumps(
-            #         {
-            #             "model_response": response.model_dump(mode="json"),
-            #             "tool_trace": trace,
-            #             "final_response": final_response.model_dump(mode="json"),
-            #             "answer": final_response.output_text,
-            #         },
-            #         indent=2,
-            #     )
-            # )
-
-            print(final_response.output_text)
+            print(answer)
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("question")
+    parser.add_argument("--output", default="evidence/task3-run.json")
+    parser.add_argument("--max-rounds", type=int, default=6)
+    args = parser.parse_args()
+
     asyncio.run(main())
