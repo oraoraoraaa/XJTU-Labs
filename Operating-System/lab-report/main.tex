@@ -11,17 +11,52 @@
 \else
   \documentclass[UTF8,a4paper,11pt,fontset=fandol]{ctexart}
 \fi
-\newcommand{\ClassName}{}
-\newcommand{\StudentName}{}
-\newcommand{\StudentID}{}
+\newcommand{\ClassName}{计算机2301}
+\newcommand{\StudentName}{李祥熙}
+\newcommand{\StudentID}{2234412799}
 
 \usepackage[left=24mm,right=24mm,top=23mm,bottom=22mm,headheight=15pt,headsep=6mm,footskip=10mm]{geometry}
 \usepackage{xcolor,fancyhdr,graphicx}
+\usepackage{amsmath}
 \usepackage{listings}
+\usepackage{array}
 \usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{float}
+\usepackage{enumitem}
+\usepackage{tikz}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric,fit}
 \usepackage[unicode,hidelinks,pdftitle={西安交通大学操作系统设计专题实验报告}]{hyperref}
+\sloppy
+\emergencystretch=1.5em
 \definecolor{Navy}{HTML}{233B50}
 \definecolor{Slate}{HTML}{4B5D68}
+\definecolor{CodeBg}{HTML}{F6F8FA}
+\definecolor{AccentBlue}{HTML}{3B7EA1}
+\definecolor{AccentTeal}{HTML}{2A9D8F}
+\definecolor{AccentAmber}{HTML}{E76F51}
+
+\lstset{
+  backgroundcolor=\color{CodeBg},
+  basicstyle=\ttfamily\footnotesize,
+  keywordstyle=\color{Navy}\bfseries,
+  commentstyle=\color{Slate}\itshape,
+  stringstyle=\color{AccentTeal},
+  breaklines=true,
+  columns=flexible,
+  frame=single,
+  rulecolor=\color{Slate!55},
+  framerule=0.5pt,
+  xleftmargin=4pt,
+  xrightmargin=4pt,
+  aboveskip=6pt,
+  belowskip=6pt,
+  showstringspaces=false,
+  tabsize=4
+}
+
 \setlength{\parindent}{2em}
 \setlength{\parskip}{0pt}
 \setcounter{secnumdepth}{3}
@@ -78,31 +113,178 @@
 
 \subsection{实验目的}\label{sec:mcp-purpose}
 
-\blankline
+本阶段在 openEuler 24.03 LTS 云主机环境下搭建并验证基于模型上下文协议（Model Context Protocol，MCP）的实验基础框架，具体目标包括：
+\begin{enumerate}[nosep,leftmargin=2.4em]
+  \item 在普通实验用户（非 \texttt{root}）与独立 Python 3.11.16 虚拟环境（\texttt{.venv}）下配置锁定依赖，通过环境前置检查与框架单元回归测试；
+  \item 理解“大语言模型 API $\leftrightarrow$ Host（内置 MCP Client） $\leftrightarrow$ \texttt{stdio} 传输 $\leftrightarrow$ FastMCP Server $\leftrightarrow$ 操作系统学生模块”的分层架构与密钥隔离原则；
+  \item 验证 16 个已注册 MCP 工具的 Schema 发现机制，确认基线工具 \texttt{get\_time}、\texttt{get\_memory\_info} 的真实返回格式，以及未实现模块通过 \texttt{StudentTaskPending} 向外暴露 \texttt{NOT\_IMPLEMENTED} 状态的契约行为；
+  \item 完成本地终端与远程 openEuler 云主机之间基于 SSH \texttt{stdio} 管道的模型调用闭环测试。
+\end{enumerate}
 
 \subsection{实验内容}\label{sec:mcp-content}
 
-\blankline
+实验一围绕课程提供的通信骨架与协议边界展开，实际完成以下内容：
+\begin{enumerate}[nosep,leftmargin=2.4em]
+  \item 在 openEuler 24.03 云机上运行 \texttt{preflight.py}、\texttt{prepare\_lab.py} 与 \texttt{validate\_lab.py --stage framework}，核验 Python 版本、锁定包版本与固定实验样本目录 \texttt{lab-data}；
+  \item 使用 \texttt{mcp\_check.py --list} 导出并检查统一入口注册的 16 个工具及其 JSON Schema，验证 \texttt{get\_time} 和 \texttt{get\_memory\_info} 的实测输出；
+  \item 运行框架回归测试 \texttt{test\_framework.py} 与 \texttt{test\_setup.py}，验证路径越界/符号链接拒绝、同用户 PID 校验、未实现任务报错与响应截断保护等安全边界；
+  \item 编写并运行 \texttt{host\_deepseek.py}，以本地 Arch Linux 作为 Host，通过 \texttt{ssh -T -o BatchMode=yes oslab} 启动远端 openEuler 上的 \texttt{server.py}，完成首个基于 DeepSeek API 与真实 MCP Server 的跨机通信验证。
+\end{enumerate}
 
 \subsection{实验原理与方案}\label{sec:mcp-principles}
 
-\blankline
+系统整体采用“控制面与执行面分离、密钥与内核隔离”的四层架构，如图~\ref{fig:arch} 所示。模型侧通过 HTTPS 与 Host 通信；Host 内部集成 MCP Client（\texttt{mcp.ClientSession}）及工具参数桥接层（\texttt{mcp\_bridge.py}），以标准输入输出（\texttt{stdio}）子进程的方式启动 \texttt{server.py}。MCP 协议报文独占 \texttt{stdout}，调试与运行日志全部输出至 \texttt{stderr}，环境变量中含 \texttt{KEY}、\texttt{SECRET}、\texttt{TOKEN}、\texttt{PASSWORD} 的字段在拉起子进程前被过滤，保证 MCP Server 不接触任何模型 API Key，也不开放公网监听端口。
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+  node distance=12mm and 16mm,
+  box/.style={draw=Navy,rounded corners=3pt,fill=CodeBg,minimum width=31mm,minimum height=11mm,align=center,font=\small},
+  sub/.style={draw=Slate,dashed,rounded corners=3pt,fill=white,minimum width=28mm,minimum height=9mm,align=center,font=\footnotesize},
+  arr/.style={-{Stealth[length=2.4mm]},thick,draw=Navy}
+]
+  \node[box] (llm) {LLM API\\(\texttt{deepseek-flash})};
+  \node[box,right=of llm] (host) {Host 主控\\(\texttt{host\_deepseek.py})};
+  \node[box,right=of host] (srv) {FastMCP Server\\(\texttt{server.py}, 16 Tools)};
+  \node[box,below=13mm of srv] (stu) {学生实现区\\(\texttt{students/*.py})};
+  \node[box,left=of stu] (kern) {openEuler 24.03 内核\\(\texttt{/proc}, \texttt{statvfs}, \texttt{inotify})};
+  \node[sub,below=13mm of llm] (bridge) {校验桥接层\\(\texttt{mcp\_bridge.py})};
+
+  \draw[arr] (llm) -- node[above,font=\scriptsize]{HTTPS} (host);
+  \draw[arr] (host) -- node[above,font=\scriptsize]{SSH / stdio} (srv);
+  \draw[arr] (srv) -- node[right,font=\scriptsize]{\texttt{os\_tools.py}} (stu);
+  \draw[arr] (stu) -- node[above,font=\scriptsize]{只读采样 / 模拟} (kern);
+  \draw[arr,dashed] (host) -- (bridge);
+\end{tikzpicture}
+\caption{基于 MCP 的操作系统状态监控与分析助手总体架构}\label{fig:arch}
+\end{figure}
+
+图~\ref{fig:arch} 展示了请求与数据流的完整路径：大模型仅向 Host 返回结构化的工具调用请求（\texttt{function\_call}）；Host 先经由 \texttt{mcp\_bridge.py} 完成工具白名单、JSON Schema 以及 PID 来源校验，再通过 \texttt{stdio} 将合法调用转发给 openEuler 端运行的 \texttt{server.py}；Server 调用 \texttt{students/} 中的真实采集或纯教学模拟函数后，统一封装为标准信封返回。
+
+为保证工具输出结构一致、可审计，所有工具统一调用 \texttt{lab\_common.result} 构造包含 9 个固定字段的 JSON 信封：\texttt{ok}（布尔状态）、\texttt{kind}（\texttt{observation}、\texttt{simulation} 或 \texttt{status}）、\texttt{sampled\_at}（带时区的 UTC ISO 时间戳）、\texttt{platform}、\texttt{source}、\texttt{units}、\texttt{data}、\texttt{error} 与 \texttt{limitations}。在协议与业务状态码设计上，工具未实现时统一抛出 \texttt{StudentTaskPending}，由 \texttt{server.py} 中的 \texttt{@bounded} 装饰器拦截并转为 \texttt{ok=false, error="NOT\_IMPLEMENTED"}，命令行工具据此返回退出码 \texttt{2}；成功返回退出码 \texttt{0}；协议或参数/运行时异常返回非零退出码（\texttt{1} 或 \texttt{3}）。
 
 \subsection{实验步骤}\label{sec:mcp-steps}
 
-\blankline
+在 openEuler 24.03 云主机普通用户目录下激活虚拟环境后，依次执行以下验证步骤：
+\begin{lstlisting}[language=bash]
+cd ~/oslab2403/src
+source .venv/bin/activate
+python preflight.py --require-version 24.03
+python prepare_lab.py
+python validate_lab.py --stage framework
+python -m unittest test_framework test_setup -v
+python mcp_check.py --list
+python mcp_check.py get_time --unwrap
+python mcp_check.py get_memory_info --unwrap
+\end{lstlisting}
+
+上述命令依次完成三项核验：首先确认操作系统版本为 openEuler 24.03 且生成 \texttt{lab-data/} 受限测试目录（权限 \texttt{0700}，包含 \texttt{notes.txt}、\texttt{sample.csv}、\texttt{cache.bin}）；其次通过真实 MCP 子进程完成框架阶段验收和全部基础框架单元测试；最后通过 \texttt{mcp\_check.py} 分别检查 16 个工具注册清单及两条基线工具的解包 JSON 输出。完成远端校验后，在本地主机执行 \texttt{host\_deepseek.py}，验证跨 SSH \texttt{stdio} 的模型工具闭环。
 
 \subsection{通信框架设计与代码实现}\label{sec:mcp-implementation}
 
-\blankline
+通信层核心由 \texttt{server.py} 中的 \texttt{@bounded} 异常包装器、\texttt{lab\_common.py} 中的安全边界函数以及 \texttt{mcp\_bridge.py} 中的调用前校验组成。下面给出 \texttt{server.py} 中 \texttt{bounded} 与 \texttt{lab\_common.py} 中安全校验的关键片段：
+
+\begin{lstlisting}[language=Python]
+# server.py: unified exception-to-envelope wrapper for all 16 MCP tools
+def bounded(fn):
+    @functools.wraps(fn)
+    def wrap(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except StudentTaskPending as exc:
+            value = ops.result(fn.__name__, kind="status", error="NOT_IMPLEMENTED")
+            value.update(task=exc.task, location=exc.location, message=str(exc))
+            return value
+        except (ValueError, OSError, ops.psutil.Error, NotImplementedError) as exc:
+            return ops.result(
+                fn.__name__, error=f"{type(exc).__name__}: {str(exc)[:240]}"
+            )
+    return wrap
+\end{lstlisting}
+
+在 \texttt{bounded} 装饰器中，所有学生函数显式抛出的 \texttt{StudentTaskPending} 均会被转换为标准信封（携带 \texttt{task} 与源码 \texttt{location} 字段），从而避免未完成模块返回假零值或空字典掩盖真实进度；参数错误（\texttt{ValueError}）、内核或文件异常（\texttt{OSError} / \texttt{psutil.Error}）以及平台不支持（\texttt{NotImplementedError}）则被统一截断至 240 字符写入 \texttt{error} 字段，保障 MCP 协议层不因业务异常而崩溃。
+
+\begin{lstlisting}[language=Python]
+# lab_common.py: bounded directory & same-UID process guards
+def safe_path(value="."):
+    if not isinstance(value, str) or len(value) > 200:
+        raise ValueError("path: string <=200 chars")
+    raw = ROOT / value
+    if any(
+        p.is_symlink()
+        for p in [raw, *raw.parents]
+        if p != ROOT and p.is_relative_to(ROOT)
+    ):
+        raise ValueError("symlink paths are not allowed")
+    path = raw.resolve()
+    if not path.is_relative_to(ROOT):
+        raise ValueError("path must stay inside OSLAB_ROOT")
+    if not path.exists():
+        raise ValueError("path does not exist; run prepare_lab.py first")
+    return path
+
+def own_process(pid):
+    integer(pid, 1, 2147483647, "pid")
+    proc = psutil.Process(pid)
+    if not hasattr(os, "getuid") or proc.uids().real != os.getuid():
+        raise ValueError("only processes owned by the current user are allowed")
+    return proc
+\end{lstlisting}
+
+\texttt{safe\_path} 先检查从目标路径到 \texttt{ROOT} 之间的每一级路径均不为符号链接，再调用 \texttt{resolve()} 折叠 \texttt{..} 路径分量并校验 \texttt{is\_relative\_to(ROOT)}，从而从机制上阻断目录穿越与符号链接逃逸。\texttt{own\_process} 使用严格的 \texttt{type(value) is int} 校验（拒绝将 \texttt{bool} 当作整数传入），并核对进程的真实 UID 与当前实验用户一致，确保工具只访问同用户进程。
 
 \subsection{运行结果截图与分析}\label{sec:mcp-results}
 
-\blankline
+在目标云主机（\texttt{oslab}）上采集到的系统运行环境与锁定依赖版本如表~\ref{tab:env} 所示。
+
+\begin{table}[H]
+\centering
+\caption{openEuler 24.03 LTS 目标云主机实验环境与锁定依赖}\label{tab:env}
+\small
+\begin{tabularx}{\textwidth}{l>{\raggedright\arraybackslash}X}
+\toprule
+项目 & 实测值 \\
+\midrule
+操作系统与内核 & \nolinkurl{Linux-6.6.0-145.0.13.139.oe2403.x86_64-x86_64-with-glibc2.38} \\
+CPU 与物理内存 & \texttt{1 vCPU}；物理内存 \texttt{1,527,984,128 B}（约 \texttt{1457.2 MiB}）；\texttt{swap.total = 0} \\
+根文件系统容量 & \texttt{42,156,257,280 B}（约 \texttt{39.26 GiB}）；\texttt{2,621,440} 个总 inode \\
+Python 解释器 & \texttt{Python 3.11.16}（独立 \texttt{.venv}，普通用户 \texttt{uid=1000}） \\
+锁定依赖版本 & \texttt{mcp 1.30.0}，\texttt{psutil 7.2.2}，\texttt{httpx 0.28.1}，\texttt{pydantic 2.13.5}，\texttt{jsonschema 4.26.0} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+在框架检查中，\texttt{mcp\_check.py --list} 成功发现了全部 16 个工具（内存域 6 个、文件域 4 个、进程域 5 个及基础 \texttt{get\_time}）。以下为在 openEuler 24.03 上实测得到的 \texttt{get\_time} 与 \texttt{get\_memory\_info} 原始返回片段：
+
+\begin{lstlisting}[language=Python]
+# get_time({}) -> PASSED
+{
+  "ok": true, "kind": "status",
+  "sampled_at": "2026-12-09T10:50:42.258666+00:00",
+  "platform": "Linux", "source": "Python datetime",
+  "units": {}, "data": {"timezone": "UTC"}, "error": null, "limitations": []
+}
+
+# get_memory_info({}) -> PASSED
+{
+  "ok": true, "kind": "observation",
+  "sampled_at": "2026-12-09T10:50:42.261289+00:00",
+  "platform": "Linux", "source": "psutil.virtual_memory / swap_memory",
+  "units": {"memory": "bytes", "percent": "percent"},
+  "data": {
+    "total": 1527984128, "available": 1109725184, "used": 418258944,
+    "free": 311603200, "percent": 27.4,
+    "swap": {"total": 0, "used": 0, "free": 0, "percent": 0.0, "sin": 0, "sout": 0}
+  },
+  "error": null
+}
+\end{lstlisting}
+
+从输出可见，两条基线工具的 \texttt{ok} 均为 \texttt{true}，\texttt{sampled\_at} 携带完整 UTC 时区偏移，单位与数据来源标注明确。值得注意的是，云主机配置了 \texttt{swap.total = 0}（未启用交换分区），因此后续实验中任何进程采样里的系统级 \texttt{sin/sout} 均恒为 \texttt{0}，在分析内存压力时应以 \texttt{available} 与进程缺页计数为准，而不能将零交换直接等同于无缺页事件。此外，\texttt{test\_framework.py} 与 \texttt{test\_setup.py} 全部通过，确认了未知工具拦截、Schema 参数拒绝、越界路径拒绝及单字节/符号链接防护全部有效。
 
 \subsection{实验总结}\label{sec:mcp-conclusion}
 
-\blankline
+实验一打通了本地 Host、远端 openEuler 24.03 MCP Server 与大模型 API 之间的协议链路。通过 \texttt{stdio} 隔离与 \texttt{@bounded} 信封封装，模型侧既能发现并调用远端主机上的操作系统工具，又无法突破普通用户权限或接触环境变量中的 API 密钥；同时，区分“协议调用成功（\texttt{isError=false}）”与“业务状态（\texttt{ok} / \texttt{NOT\_IMPLEMENTED}）”的设计为实验二的渐进式开发奠定了稳定的验证基础。
 
 \clearpage
 
@@ -110,41 +292,447 @@
 
 \subsection{实验目的}\label{sec:os-purpose}
 
-\blankline
+围绕操作系统的内存管理、文件系统与进程调度三大核心子系统，在 openEuler 24.03 真实内核环境下设计与实现观测及教学模拟工具，达到以下目标：
+\begin{enumerate}[nosep,leftmargin=2.4em]
+  \item 掌握 Linux \texttt{/proc} 伪文件系统（\texttt{smaps}、\texttt{stat}、\texttt{schedstat}）、\texttt{statvfs} 与原生 \texttt{inotify} 系统调用的数据采集方法与测量边界；
+  \item 明确区分真实操作系统观测指标（存在非原子快照、共享页、采样窗口等局限）与离散教学算法模拟（零切换开销、预知未来或抽象块模型）；
+  \item 实现页面置换（\texttt{FIFO/LRU/CLOCK/OPT}）、磁盘块分配（\texttt{contiguous/linked/indexed}）与单核 CPU 调度（\texttt{FCFS/SJF/RR}，含到达边界与 CPU/IO 交替 \texttt{bursts}），并通过独立边界反例测试与受控负载对比实验验证实现正确性。
+\end{enumerate}
 
 \subsection{实验内容}\label{sec:os-content}
 
-\blankline
+实验二在 \texttt{src/students/} 目录下的四个模块中完成了全部 14 项基础任务（含内部辅助解析函数 \texttt{M2a}、\texttt{M4a}、\texttt{P3a}），各模块任务编号与状态汇总如表~\ref{tab:tasks} 所示。选做扩展算法（\texttt{A1} 的 \texttt{RANDOM}/\texttt{SECOND\_CHANCE}/\texttt{HYBRID} 与 \texttt{A2} 的 \texttt{MLFQ}）及可选辅助（\texttt{interaction\_helpers.py} 的 \texttt{N1/N2}）未实现，按契约保留显式 \texttt{StudentTaskPending} 抛出，不以其他算法替代。
+
+\begin{table}[H]
+\centering
+\caption{实验二学生任务完成情况总览}\label{tab:tasks}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabularx}{\textwidth}{lp{4.3cm}>{\raggedright\arraybackslash}Xl}
+\toprule
+模块 & 编号与函数名 & 核心功能与采集/模拟对象 & 状态 \\
+\midrule
+内存管理 & \nolinkurl{M1 list_top_processes} & 同真实 UID 进程扫描、\nolinkurl{NoSuchProcess/AccessDenied} 计数、按 RSS 降序取前 \texttt{limit} 项 & 已完成 \\
+内存管理 & \nolinkurl{M2a/M2 parse_smaps, get_process_memory} & 读取并解析 \nolinkurl{/proc/PID/smaps}（2\,MB/20 项有界截断、去路径只留基名），联合 \texttt{psutil} 字节指标 & 已完成 \\
+内存管理 & \nolinkurl{M3 analyze_memory_patterns} & 纯序列代理指标：不同页数、重复引用、平均复用间隔与相邻页号比例 & 已完成 \\
+内存管理 & \nolinkurl{M4a/M4 read_proc_faults, sample_process_memory} & \nolinkurl{rfind(")")} 解析 \texttt{minflt/majflt}，双时钟有界采样、\nolinkurl{is_running()} 防 PID 复用及增量 \texttt{delta} & 已完成 \\
+内存管理 & \nolinkurl{A1 page_replace} & \texttt{FIFO/LRU/CLOCK/OPT} 页面置换模拟与逐帧日志（\texttt{CLOCK} 含 \nolinkurl{reference_bits/hand/cleared_slots}） & 基础已完成 \\
+文件系统 & \nolinkurl{F1 get_filesystem_info} & 所在文件系统字节容量与 \texttt{statvfs} inode（区分 \nolinkurl{f_ffree/f_favail}，无固定 inode 返回 \texttt{None}） & 已完成 \\
+文件系统 & \nolinkurl{F2 analyze_file_distribution} & \nolinkurl{os.scandir}+\texttt{lstat} 有界遍历（500 条/3 层/2s），不跟随符号链接，区分逻辑字节与 \nolinkurl{st_blocks*512} & 已完成 \\
+文件系统 & \nolinkurl{F3 trace_file_access} & \texttt{ctypes} 调用 \nolinkurl{libc.so.6} 原生 \nolinkurl{inotify_init1/add_watch}，\texttt{select} 限时读取，\texttt{struct} 解包及 \texttt{finally} 回收 & 已完成 \\
+文件系统 & \nolinkurl{A3 disk_allocate} & 连续、链接（8B 指针）、单级索引（\nolinkurl{block_size//8} 容量）分配、删除、失败回滚与碎片指标 & 已完成 \\
+进程调度 & \nolinkurl{P1 get_process_tree} & 同真实 UID 进程树/森林构造，保留真实 \texttt{pid/ppid/name} 及越界忽略数 \texttt{omitted} & 已完成 \\
+进程调度 & \nolinkurl{P2 monitor_context_switches} & 系统全局与同用户进程自愿/非自愿上下文切换增量及实际 \texttt{monotonic} 频率 & 已完成 \\
+进程调度 & \nolinkurl{P3a/P3 parse_cpu, analyze_scheduling} & 两次重开 \nolinkurl{/proc/stat} 解析前 8 项 CPU jiffies 并计算 5 类时间占比 & 已完成 \\
+进程调度 & \nolinkurl{P4 get_process_schedstat} & 读取 \nolinkurl{sched_schedstats} 与两次 \nolinkurl{/proc/PID/schedstat}，禁用时 \nolinkurl{mean_runqueue_wait_ns} 降级为 \texttt{None} & 已完成 \\
+进程调度 & \nolinkurl{A2 scheduler} & 离散 tick 单核调度（\texttt{FCFS/SJF/RR}），支持 \texttt{bursts} CPU/IO 交替与 \texttt{IDLE} 区间 & 基础已完成 \\
+\bottomrule
+\end{tabularx}
+\end{table}
 
 \subsection{实验原理与方案}\label{sec:os-principles}
 
-\blankline
+\subsubsection{内存管理原理与边界}
+进程物理内存占用不能简单用各进程 RSS 相加，因为 RSS 包含多个进程映射的共享库只读页；\texttt{/proc/<pid>/smaps} 进一步给出每个虚拟内存映射区间的 \texttt{Size}（虚拟映射大小）、\texttt{Rss}（当前驻留物理内存）、\texttt{Pss}（按共享进程数均摊的比例驻留集）以及 \texttt{Private\_Dirty}（进程独占脏页），三者单位在内核接口中均为 \texttt{KiB}。在解析 \texttt{/proc/<pid>/stat} 获取累计次缺页（\texttt{minflt}）与主缺页（\texttt{majflt}）时，由于第 2 字段进程名 \texttt{(comm)} 可包含空格甚至嵌套右括号，直接按空格切分会导致后续下标漂移，必须先用 \texttt{rfind(")")} 锚定最后一个右括号，再切分余下字段并取 \texttt{rest[7]} 与 \texttt{rest[9]}。在时序采样中，墙上时钟 \texttt{datetime.now(timezone.utc)} 可能受 NTP 校时影响发生跳变，因此另用单调递增的 \texttt{time.monotonic()} 计算真实采样间隔，并在每次读 \texttt{/proc} 前后通过 \texttt{proc.is\_running()} 核验进程出生时间，防止采样窗口内进程退出或 PID 复用造成计数器错减。
+
+\subsubsection{文件系统观测与离散分配模型}
+Linux 将不同存储分区挂载到统一目录树，因此 \texttt{os.statvfs} 与 \texttt{psutil.disk\_usage} 返回的是目录所属\textbf{挂载文件系统}的总容量与总 inode 槽位数，而非单个目录的占用大小；其中 \texttt{f\_ffree} 表示全部空闲 inode，\texttt{f\_favail} 表示非特权用户可用的空闲 inode，而当 \texttt{f\_files == 0}（如动态 inode 文件系统或部分非 POSIX 挂载）时必须返回 \texttt{None} 而非伪造 \texttt{0}。目录遍历时使用 \texttt{entry.stat(follow\_symlinks=False)}（等价于 \texttt{lstat}）读取符号链接本身而非目标文件，利用 \texttt{st\_size} 与 \texttt{st\_blocks * 512} 对比文件逻辑大小与磁盘块实际分配字节（揭示块对齐导致的内部碎片）。事件追踪方面，\texttt{inotify\_init1(O\_NONBLOCK | O\_CLOEXEC)} 创建非阻塞且随 \texttt{exec} 自动关闭的监控描述符，\texttt{select.select([fd], [], [], remaining)} 使线程在内核等待队列中零 CPU 占用休眠直到事件到达或超时，随后按 16 字节固定 C 结构体头部（\texttt{iIII}）加变长文件名逐条解包。离散磁盘分配模拟中，三种策略的开销差异如下：连续分配元数据为 0 但受制于最大空闲连续段（易发生外部碎片）；链接分配每块消耗 8 字节指针（可用数据空间降为 \texttt{block\_size - 8}）；单级索引分配每个文件额外占用 1 个索引块（\texttt{block\_size} 字节）且受索引块容量 \texttt{block\_size // 8} 限制，所有策略在创建失败时均需事务式回滚，绝不保留部分占用块。
+
+\subsubsection{进程观测与离散 CPU 调度}
+进程切换中，进程主动等待 I/O 或睡眠产生\textbf{自愿切换（voluntary）}，时间片耗尽或被高优先级任务抢占产生\textbf{非自愿切换（involuntary）}。读取 \texttt{/proc/stat} 汇总 \texttt{cpu} 行时只取前 8 项（\texttt{user, nice, system, idle, iowait, irq, softirq, steal}），因为 \texttt{guest} 与 \texttt{guest\_nice} 已包含在 \texttt{user/nice} 中；合并 \texttt{user+nice} 与 \texttt{system+irq+softirq} 后与 \texttt{idle}、\texttt{iowait}、\texttt{steal} 五项占比之和恒为 \texttt{100\%}。读取 \texttt{/proc/<pid>/schedstat} 与 \texttt{/proc/stat} 均需在休眠后重新打开文件而非 \texttt{seek(0)}，以避免 Linux \texttt{seq\_file} 缓冲区缓存旧数据或持有已退出进程旧 inode。离散调度模拟在每个时间片 \texttt{[t, t+1)} 内严格按“新任务到达 $\rightarrow$ I/O 完成唤醒 $\rightarrow$ RR 时间片到期重入队 $\rightarrow$ 分派运行”的顺序推进，确保新到达或刚完成 I/O 的任务不会因时间片回退任务抢占队列前端，且恒满足周转时间等于等待、CPU 与 I/O 三者之和。
 
 \subsection{实验步骤}\label{sec:os-steps}
 
-\blankline
+为在本地开发机与远端 openEuler 24.03 云机上保持一致的可重复验收流程，本实验编写了自动化检查脚本 \texttt{src/run.sh}，在远端 openEuler 24.03 云机依次执行如下验收流程：
+\begin{lstlisting}[language=bash]
+cd ~/oslab2403/src
+source .venv/bin/activate
+python prepare_lab.py
+python validate_lab.py --stage all --require-openeuler --require-version 24.03
+python -m unittest test_student_acceptance test_student_custom -v
+python experiments.py --module all --controlled
+python acceptance_scripts/ta_task2_check.py --set A --skip-provided
+\end{lstlisting}
 
 \subsection{核心算法设计与代码实现}\label{sec:os-implementation}
 
 \subsubsection{内存管理}\label{sec:memory-implementation}
 
-\blankline
+\texttt{students/memory.py} 中的 \texttt{parse\_smaps} 通过状态机逐行扫描虚拟内存段头与指标行，利用 \texttt{os.path.basename} 仅保留映射文件名或 \texttt{[heap]} 等标签而不暴露宿主机完整路径；\texttt{parse\_proc\_faults} 与 \texttt{sample\_process\_memory} 的关键实现如下：
+
+\begin{lstlisting}[language=Python]
+def parse_proc_faults(text: str) -> dict:
+    rparen = text.rfind(")")
+    if rparen == -1:
+        raise ValueError("cannot find right parenthesis in the passed string")
+    rest = text[rparen + 1 :].split()
+    if len(rest) <= 9:
+        raise ValueError("incomplete /proc/PID/stat fields")
+    return {
+        "minor_faults": int(rest[7]),
+        "major_faults": int(rest[9]),
+    }
+
+def ensure_process_alive(proc: psutil.Process) -> None:
+    if not proc.is_running():
+        raise ValueError(f"process {proc.pid} exited or PID was reused")
+\end{lstlisting}
+
+上述实现通过 \texttt{rparen == -1} 与 \texttt{len(rest) <= 9} 显式校验防御截断输入，避免 \texttt{IndexError} 绕过 \texttt{@bounded} 捕获；在 \texttt{sample\_process\_memory} 采样循环中，先建立 \texttt{keys} 列表并在 Linux 下动态追加 \texttt{minor\_faults/major\_faults}，由统一字典推导 \texttt{\{k: rows[-1][k] - rows[0][k] for k in keys\}} 计算增量，消除了手工逐项相减遗漏减数的风险，并在每次读取 \texttt{/proc/PID/stat} 前后调用 \texttt{ensure\_process\_alive(proc)} 检查进程存活及出生时间一致性。
+
+在 \texttt{students/algorithms.py} 的 \texttt{page\_replace} 中，统一通过分发表 \texttt{VALID\_ALGORITHM} 路由至 \texttt{replace\_fifo}、\texttt{replace\_lru}、\texttt{replace\_opt} 与 \texttt{replace\_clock}，以下展示 \texttt{OPT} 与 \texttt{CLOCK} 的核心置换逻辑：
+
+\begin{lstlisting}[language=Python]
+# replace_opt: look ahead in pages[step:] to evict farthest future use
+if len(slots) == frames:
+    future = pages[step:]
+    furthest_distance = -1
+    furthest = slots[0]
+    for p in slots:
+        try:
+            distance = future.index(p)
+        except ValueError:
+            distance = float("inf")
+        if distance > furthest_distance:
+            furthest_distance = distance
+            furthest = p
+        if furthest_distance == float("inf"):
+            break
+    slots.remove(furthest)
+    evicted = furthest
+
+# replace_clock: in-place replacement preserves slot <-> reference_bit alignment
+if len(slots) == frames:
+    while ref_bits[hand] == 1:
+        ref_bits[hand] = 0
+        cleared_slots.append(hand)
+        hand = (hand + 1) % frames
+    evicted = slots[hand]
+    slots[hand] = page
+    ref_bits[hand] = 1
+    hand = (hand + 1) % frames
+else:
+    evicted = None
+    slots.append(page)
+    ref_bits[len(slots) - 1] = 1
+    hand = (hand + 1) % frames
+\end{lstlisting}
+
+实现中有一个关键设计差异：\texttt{FIFO/LRU} 可以使用 \texttt{deque} 从队首弹出淘汰页，而 \texttt{CLOCK} 必须使用\textbf{原地覆写}（\texttt{slots[hand] = page}）而非 \texttt{pop(hand)+append}，否则后续页框索引左移会破坏 \texttt{slots} 与 \texttt{ref\_bits} 数组的一一对应关系；每步日志均通过 \texttt{list(slots)} 与 \texttt{list(ref\_bits)} 做浅拷贝快照，保证历史步骤不会被后续操作篡改。
 
 \subsubsection{文件系统}\label{sec:filesystem-implementation}
 
-\blankline
+\texttt{students/filesystem.py} 分别通过 \texttt{statvfs}、有界 \texttt{scandir} 栈遍历及原生 \texttt{inotify} 实现 \texttt{F1}--\texttt{F3}。在 \texttt{F2}（\texttt{analyze\_file\_distribution}）中，除控制 2 秒超时、3 层深度与 \texttt{max\_files} 上限外，采用二分插入维持最多 5 个最大文件的有序列表；在 \texttt{F3}（\texttt{trace\_file\_access}）中通过 \texttt{ctypes} 调用 \texttt{libc.so.6} 并显式声明 C 函数参数类型与返回类型：
+
+\begin{lstlisting}[language=Python]
+def parse_inotify_buffer(buf: bytes) -> tuple[list[dict], bool]:
+    offset, overflow, files = 0, False, []
+    while offset + 16 <= len(buf):
+        wd, event_mask, cookie, name_len = struct.unpack_from("iIII", buf, offset)
+        file_name = (
+            buf[offset + 16 : offset + 16 + name_len]
+            .split(b"\x00", 1)[0]
+            .decode(errors="replace")
+        )
+        event_flags = [label for bit, label in EVENT_MASKS if event_mask & bit]
+        if event_mask & IN_Q_OVERFLOW:
+            overflow = True
+        files.append({"name": file_name, "events": event_flags})
+        offset += 16 + name_len
+    return (files, overflow)
+
+# Inside trace_file_access: bounded select loop + guaranteed fd cleanup
+fd = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+if fd < 0:
+    raise OSError(ctypes.get_errno(), os.strerror(ctypes.get_errno()))
+try:
+    wd = libc.inotify_add_watch(fd, os.fsencode(target), mask)
+    if wd < 0:
+        raise OSError(ctypes.get_errno(), os.strerror(ctypes.get_errno()))
+    start = time.monotonic()
+    deadline = start + seconds
+    while len(events) < 32:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        ready, _, _ = select.select([fd], [], [], remaining)
+        if ready:
+            try:
+                buf = os.read(fd, 4096)
+            except BlockingIOError:
+                continue
+            event, ovf = parse_inotify_buffer(buf)
+            overflow = overflow or ovf
+            if len(event) + len(events) > 32:
+                truncated = True
+            events.extend(event[: 32 - len(events)])
+        else:
+            break
+    duration_seconds = time.monotonic() - start
+finally:
+    os.close(fd)
+\end{lstlisting}
+
+\texttt{EVENT\_MASKS} 将 \texttt{IN\_CLOSE\_WRITE | IN\_CLOSE\_NOWRITE} 合并为同一条目映射至 \texttt{"CLOSE"}，既覆盖可写/只读关闭又防止重复输出标签；\texttt{select} 按剩余时间 \texttt{remaining} 休眠并在被事件提前唤醒后继续循环至窗口结束或事件数达到 32 条上限；\texttt{finally: os.close(fd)} 保障即使 \texttt{inotify\_add\_watch} 或读取阶段抛出 \texttt{OSError}，文件描述符也会立即释放。
+
+\texttt{A3}（\texttt{disk\_allocate}）将三种策略的公共状态维护（\texttt{disk} 数组与 \texttt{files} 元数据表）与块选择逻辑解耦，由 \texttt{pick\_block} 完成原子性的可分配性检查：
+
+\begin{lstlisting}[language=Python]
+def pick_block(strategy: str, disk: list, data_blocks: int, block_size: int):
+    match strategy:
+        case "contiguous":
+            curr = 0
+            for idx, slot in enumerate(disk):
+                if slot is None:
+                    curr += 1
+                    if curr == data_blocks:
+                        return (list(range(idx - data_blocks + 1, idx + 1)), None, None)
+                else:
+                    curr = 0
+            return ([], None, "insufficient contiguous blocks")
+        case "linked":
+            free = [idx for idx, slot in enumerate(disk) if slot is None]
+            if len(free) < data_blocks:
+                return ([], None, "insufficient free blocks")
+            return (free[:data_blocks], None, None)
+        case "indexed":
+            if data_blocks > block_size // 8:
+                return ([], None, "exceeds single-level index capacity")
+            free = [idx for idx, slot in enumerate(disk) if slot is None]
+            if len(free) < data_blocks + 1:
+                return ([], None, "insufficient free blocks")
+            return (free[: data_blocks + 1], free[0], None)
+\end{lstlisting}
+
+只有当 \texttt{pick\_block} 返回 \texttt{error is None} 时，主循环才会写入 \texttt{disk[i] = op["name"]} 并登记 \texttt{files[op["name"]]}；如果分配失败（或重复创建、删除不存在文件），\texttt{disk} 与 \texttt{files} 保持原样，仅向 \texttt{log} 追加 \texttt{success=False} 记录，从构造上保证了事务式回滚与 0 号块可用性。
 
 \subsubsection{进程调度}\label{sec:scheduling-implementation}
 
-\blankline
+\texttt{students/process.py} 中 \texttt{P1}--\texttt{P4} 的采样均复用 \texttt{time.monotonic()} 计算实际区间时长。为防止 Linux \texttt{seq\_file} 缓存或进程退出后的旧句柄问题，\texttt{P3}（\texttt{analyze\_scheduling}）与 \texttt{P4}（\texttt{get\_process\_schedstat}）均采用“休眠后重新打开 \texttt{/proc} 文件”的方式采样：
+
+\begin{lstlisting}[language=Python]
+with open(f"/proc/{pid}/schedstat") as file:
+    if not proc.is_running():
+        raise ValueError("process exited or PID reused")
+    t0 = time.monotonic()
+    l0 = file.readline()
+time.sleep(seconds)
+with open(f"/proc/{pid}/schedstat") as file:
+    if not proc.is_running():
+        raise ValueError("process exited or PID reused")
+    l1 = file.readline()
+    elapsed_seconds = time.monotonic() - t0
+\end{lstlisting}
+
+对 \texttt{P4} 来说，只有当系统文件 \texttt{/proc/sys/kernel/sched\_schedstats} 明确为 \texttt{"1"} 且时间片增量 \texttt{timeslices > 0} 时，才计算 \texttt{mean\_runqueue\_wait\_ns = runqueue\_wait\_ns / timeslices}；在未启用调度统计的默认内核（如本次 openEuler 与 Arch 均返回 \texttt{"0"}）下保持 \texttt{None} 并在 \texttt{limitations} 中给出降级说明。
+
+\texttt{A2}（\texttt{scheduler}）先由 \texttt{normalize\_jobs} 统一校验作业 ID、到达时间（0--50）与 \texttt{burst}/\texttt{bursts}（奇数长度 1--9、总和不超过 90），再以单重 \texttt{O(n)} 列表重排循环推进每个离散 tick：
+
+\begin{lstlisting}[language=Python]
+# Inside scheduler tick loop: arrive -> io_done -> RR preempt -> dispatch -> execute
+new_pending = []
+for j in pending:
+    if j["arrival"] == t:
+        ready.append(j)
+        events.append({"tick": t, "event": "arrive", "id": j["id"]})
+    else:
+        new_pending.append(j)
+pending = new_pending
+
+new_blocked = []
+for j in blocked:
+    if j["rem"] == 0:
+        j["stage"] += 1
+        j["rem"] = j["bursts"][j["stage"]]
+        ready.append(j)
+        events.append({"tick": t, "event": "io_done", "id": j["id"]})
+    else:
+        new_blocked.append(j)
+blocked = new_blocked
+
+if algorithm == "RR" and preempted:
+    ready.append(preempted)
+    preempted = None
+\end{lstlisting}
+
+在同一个时间刻度 \texttt{t} 上，采用 \texttt{new\_pending} 与 \texttt{new\_blocked} 新列表收集剩余项，避免了在遍历列表时调用 \texttt{pop(idx)} 跳过同刻到达或同刻完成 I/O 的第二个任务的缺陷；当 \texttt{running} 存在时若未到完成且 \texttt{algorithm == "RR"} 恰满 \texttt{quantum}，则暂存到 \texttt{preempted} 并在下一拍的新到达与 I/O 完成之后再排入 \texttt{ready} 队尾。
 
 \subsection{运行结果截图与分析}\label{sec:os-results}
 
-\blankline
+\subsubsection{openEuler 24.03 官方验收与个人边界测试结果}
+在 \texttt{oslab} 上运行 \texttt{validate\_lab.py --stage all --require-openeuler --require-version 24.03}，三个模块共 25 项 MCP 工具调用全部返回 \texttt{PASSED}（\texttt{scope="openEuler\_target"}，\texttt{pending=[]}）；全部 29 项单元测试（\texttt{test\_framework}、\texttt{test\_setup}、\texttt{test\_student\_acceptance} 与 \texttt{test\_student\_custom}）均通过且无跳过项；助教自动化脚本 \texttt{ta\_task2\_check.py --set A} 在 openEuler 24.03 上实测获得全部可自动核对满分 \textbf{27/27}（内存 \texttt{9/9}、文件 \texttt{9/9}、进程 \texttt{9/9}）。
+
+表~\ref{tab:os-obs} 汇总了本次 openEuler 24.03 云主机上实际采集到的关键观测数值，覆盖了全部实时采集接口的核心输出。
+
+\begin{table}[H]
+\centering
+\caption{openEuler 24.03 云主机真实观测工具关键实测结果（\texttt{all-validation.json} 与 \texttt{ta-task2-A.json}）}\label{tab:os-obs}
+\small
+\begin{tabularx}{\textwidth}{llX}
+\toprule
+工具入口 & 主要参数 & openEuler 24.03 实测输出摘要 \\
+\midrule
+\texttt{list\_top\_processes} & \texttt{limit=3} & 首项 \texttt{python(407887)} RSS \texttt{67,244,032 B}（\texttt{64.1 MiB}）；\texttt{excluded=0} \\
+\texttt{get\_process\_memory} & \texttt{pid=407887} & \texttt{python3.11} \texttt{r--p} 段 \texttt{Size=1908 KiB}、\texttt{Rss=1908 KiB}、\texttt{Pss=954 KiB}（双进程均摊） \\
+\texttt{sample\_process\_memory} & \texttt{samples=2, interval=0.1} & \texttt{elapsed=0.1006s}，\texttt{rss\_bytes} 与 \texttt{minor\_faults=10956} 保持稳定 \\
+\texttt{get\_filesystem\_info} & \texttt{path="."} & 总容量 \texttt{42,156,257,280 B}（\texttt{39.26 GiB}，已用 \texttt{11.7\%}）；总 inode \texttt{2,621,440}，已用 \texttt{72,748} \\
+\texttt{analyze\_file\_distribution} & \texttt{path="."} & 固定样本 \texttt{cache.bin(64 KiB)}、\texttt{sample.csv(8 KiB)}、\texttt{notes.txt(4 KiB)}；另验证 1B 测试文件逻辑 1B、块分配 \texttt{4096 B} \\
+\texttt{trace\_file\_access} & \texttt{seconds=0.6} & 实时捕获 \texttt{notes.txt} 四轮 \texttt{OPEN/ACCESS/CLOSE}（12 条事件）；\texttt{ta\_task2\_check} 捕获全部 6 类事件共 14 条 \\
+\texttt{get\_process\_tree} & \texttt{limit=50} & 捕获 \texttt{sshd(407786)} $\rightarrow$ \texttt{bash(407787)} $\rightarrow$ \texttt{bash(407883)} $\rightarrow$ \texttt{python(407887)} $\rightarrow$ \texttt{python(407891)} 等节点 \\
+\texttt{monitor\_context\_switches} & \texttt{seconds=0.1} & 全局增量 \texttt{9} 次（约 \texttt{89.6 次/s}）；\texttt{ta\_task2\_check} 休眠负载自愿 \texttt{917 次/s}、非自愿 \texttt{0 次/s} \\
+\texttt{analyze\_scheduling} & \texttt{seconds=0.1} & 空闲态 \texttt{total\_ticks=10}（\texttt{idle=100.0\%}）；\texttt{ta\_task2\_check} 单核忙循环实测 \texttt{user=100.0\%} \\
+\texttt{get\_process\_schedstat} & \texttt{pid=407887, seconds=0.1} & 内核 \texttt{schedstats\_enabled="0"}，\texttt{mean\_runqueue\_wait\_ns=null}，附带明确降级说明 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+在 \texttt{test\_student\_custom.py} 中，本人针对三个模块分别编写了未跳过的独立边界与反例测试（见下方代码），全部 3 项在 openEuler 24.03 上执行通过：
+\begin{lstlisting}[language=Python]
+class MyExperiments(unittest.TestCase):
+    def test_memory_case(self):
+        res = analyze_memory_patterns([10, 50, 10, 50])
+        self.assertEqual(res["data"]["mean_reuse_interval"], 2.0)
+        self.assertEqual(res["data"]["adjacent_page_ratio"], 0.0)
+        faults = parse_proc_faults(
+            "4242 (my (weird) app 2) S 1000 4242 1000 0 -1 4194304 1280 55 14 2 10 3"
+        )
+        self.assertEqual(faults, {"minor_faults": 1280, "major_faults": 14})
+
+    def test_filesystem_case(self):
+        contig = disk_allocate("contiguous", 24)
+        self.assertFalse(contig["log"][-1]["success"])
+        self.assertEqual(contig["log"][-2]["map"], contig["log"][-1]["map"])
+        self.assertAlmostEqual(contig["log"][-1]["free_run_fragmentation"], 0.5)
+        indexed = disk_allocate("indexed", 24)
+        self.assertTrue(indexed["log"][-1]["success"])
+        self.assertEqual(indexed["log"][-1]["free_blocks"], 0)
+        self.assertEqual(indexed["log"][-1]["index_block"], 9)
+
+    def test_process_case(self):
+        res = scheduler(
+            [{"id": "A", "arrival": 0, "bursts": [2, 2, 1]}, {"id": "B", "arrival": 0, "burst": 2}],
+            algorithm="RR", quantum=1,
+        )
+        by_id = {j["id"]: j for j in res["jobs"]}
+        self.assertEqual((by_id["A"]["io_time"], by_id["A"]["waiting"], by_id["A"]["turnaround"]), (2, 1, 6))
+        self.assertEqual(by_id["B"]["turnaround"], 4)
+        self.assertIn({"id": "IDLE", "start": 4, "end": 5}, res["timeline"])
+        with self.assertRaises(ValueError):
+            parse_cpu("cpu 100 20 30")
+\end{lstlisting}
+
+三项自定义测试的独立手算预期与程序输出完全吻合：\texttt{test\_memory\_case} 构造了时间复用间隔为 2 但页号完全跳跃（相邻比例为 0）的序列，以及进程名含嵌套括号的 \texttt{/proc/stat} 样本；\texttt{test\_filesystem\_case} 验证了默认 24 块磁盘序列下连续分配最后一步回滚（10 个空闲块但最大连续空洞仅 5，碎片代理指标为 \texttt{0.5}）与索引分配恰好填满剩余 8 块（索引块为 \texttt{9}、空闲 0 块）的对照；\texttt{test\_process\_case} 则验证了 0 时刻同时到达且含 \texttt{CPU2-IO2-CPU1} 交替作业在 \texttt{RR(q=1)} 下的 \texttt{[4, 5)} 空闲区间及严格等式 \texttt{turnaround = 1 + 3 + 2 = 6}。
+
+\subsubsection{算法参数对照实验（\texttt{experiments.py}）}
+
+图~\ref{fig:exp-page} 与表~\ref{tab:exp-disk-sched} 展示了在 openEuler 24.03 上运行 \texttt{experiments.py --module all --controlled} 得到的三模块算法参数对照结果（输入均采用 \texttt{students/algorithms.py} 中的默认 \texttt{REFERENCE}、\texttt{DISK\_OPS} 与 \texttt{JOBS}）。
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  ybar,
+  bar width=11pt,
+  width=11.5cm,
+  height=5.3cm,
+  ylabel={缺页次数（次）},
+  symbolic x coords={FIFO,LRU,CLOCK,OPT},
+  xtick=data,
+  ymin=0, ymax=13,
+  nodes near coords,
+  nodes near coords style={font=\scriptsize},
+  legend style={at={(0.98,0.96)},anchor=north east,font=\footnotesize},
+  ymajorgrids=true,
+  grid style=dashed
+]
+\addplot[fill=Navy!80,draw=Navy] coordinates {(FIFO,11) (LRU,11) (CLOCK,11) (OPT,9)};
+\addplot[fill=AccentTeal!80,draw=AccentTeal] coordinates {(FIFO,10) (LRU,9) (CLOCK,9) (OPT,7)};
+\legend{\texttt{frames = 2}, \texttt{frames = 3}}
+\end{axis}
+\end{tikzpicture}
+\caption{默认引用串 \texttt{REFERENCE}（13 次访问）在不同页框数与置换策略下的缺页次数对照}\label{fig:exp-page}
+\end{figure}
+
+从图~\ref{fig:exp-page} 可见，当页框数从 \texttt{2} 增至 \texttt{3} 时，四类算法的缺页次数均严格下降：其中 \texttt{FIFO} 由 11 次（缺页率 84.62\%）降至 10 次（76.92\%）；\texttt{LRU} 与 \texttt{CLOCK} 均由 11 次降至 9 次（69.23\%），利用局部性避免了将活跃页 0 过早换出；理论最优 \texttt{OPT} 始终保持最低缺页（9 次降至 7 次，53.85\%）。
+
+\begin{table}[H]
+\centering
+\caption{磁盘分配（\texttt{DISK\_OPS}）与 CPU 调度（\texttt{JOBS}）多组参数对照实测数据}\label{tab:exp-disk-sched}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabularx}{\textwidth}{lp{3.4cm}>{\raggedright\arraybackslash}Xlll}
+\toprule
+模块 & 参数配置 & 关键结果 & 剩余块 / 均值 & 元数据 / 响应 & 碎片 / 利用率 \\
+\midrule
+磁盘 & \texttt{blocks=24, contiguous} & \texttt{D(7块)} 失败回滚 & 空闲 \texttt{10}（最大段 \texttt{5}） & 元数据 \texttt{0 B} & \texttt{frag = 0.5000} \\
+磁盘 & \texttt{blocks=24, linked} & 全部成功 & 空闲 \texttt{3}（最大段 \texttt{3}） & 元数据 \texttt{168 B} & \texttt{frag = 0.0000} \\
+磁盘 & \texttt{blocks=24, indexed} & 全部成功 & 空闲 \texttt{0}（最大段 \texttt{0}） & 元数据 \texttt{12288 B} & \texttt{frag = 0.0000} \\
+磁盘 & \texttt{blocks=32, contiguous} & 全部成功 & 空闲 \texttt{11}（最大段 \texttt{6}） & 元数据 \texttt{0 B} & \texttt{frag = 0.4545} \\
+\midrule
+调度 & \texttt{FCFS}（非抢占） & 等待均值 \texttt{3.333} & 周转均值 \texttt{6.333} & 响应均值 \texttt{3.333} & 利用率 \texttt{1.000} \\
+调度 & \texttt{SJF}（非抢占） & 等待均值 \texttt{2.667} & 周转均值 \texttt{5.667} & 响应均值 \texttt{2.667} & 利用率 \texttt{1.000} \\
+调度 & \texttt{RR, quantum=1} & 等待均值 \texttt{2.667} & 周转均值 \texttt{5.667} & 响应均值 \texttt{0.333} & 利用率 \texttt{1.000} \\
+调度 & \texttt{RR, quantum=2} & 等待均值 \texttt{3.333} & 周转均值 \texttt{6.333} & 响应均值 \texttt{1.000} & 利用率 \texttt{1.000} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+对照表~\ref{tab:exp-disk-sched} 直观体现了经典 OS 权衡：磁盘从 24 块扩至 32 块时，连续分配因尾部多出 8 块连续空间使 \texttt{D(7块)} 转败为胜；在 24 块紧张容量下，链接分配仅以 168 字节指针元数据避免外部碎片，而索引分配需付出 3 个索引块共 \texttt{12,288 B} 元数据并将空间完全占满。CPU 调度方面，\texttt{SJF} 通过将短作业 \texttt{C(1)} 提前至 \texttt{B(3)} 之前消除了护航效应；\texttt{RR(q=1)} 则将平均响应时间从 \texttt{FCFS} 的 \texttt{3.333} 大幅压低至 \texttt{0.333}。
+
+\subsubsection{openEuler 24.03 单核受控工作负载观测}
+
+图~\ref{fig:controlled} 与表~\ref{tab:controlled} 展示了在 openEuler 24.03（\texttt{1 vCPU}）上运行 \texttt{controlled\_runner.py} 启动 1--2 个 \texttt{workload.py} 子进程（限时 3 秒、内存上限 16 MiB）时的实时观测数据。
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  ybar=4pt,
+  bar width=13pt,
+  width=13cm,
+  height=5.4cm,
+  enlarge x limits=0.15,
+  ylabel={上下文切换频率（次/秒）},
+  symbolic x coords={sleep(1),sleep(2),cpu(1),cpu(2),memory(1)},
+  xtick=data,
+  ymin=0, ymax=1050,
+  nodes near coords,
+  nodes near coords style={font=\scriptsize},
+  legend style={at={(0.98,0.96)},anchor=north east,font=\footnotesize},
+  ymajorgrids=true,
+  grid style=dashed
+]
+\addplot[fill=AccentTeal!80,draw=AccentTeal] coordinates {(sleep(1),917.4) (sleep(2),904.5) (cpu(1),0.0) (cpu(2),0.0) (memory(1),13.3)};
+\addplot[fill=AccentAmber!85,draw=AccentAmber] coordinates {(sleep(1),0.0) (sleep(2),0.0) (cpu(1),99.3) (cpu(2),495.2) (memory(1),13.3)};
+\legend{自愿切换（均值）, 非自愿切换（均值）}
+\end{axis}
+\end{tikzpicture}
+\caption{openEuler 24.03（1 vCPU）受控负载下子进程自愿与非自愿上下文切换频率对照}\label{fig:controlled}
+\end{figure}
+
+\begin{table}[H]
+\centering
+\caption{openEuler 24.03 受控负载全量观测明细（\texttt{sleep / cpu / memory}）}\label{tab:controlled}
+\footnotesize
+\setlength{\tabcolsep}{4.5pt}
+\begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash}Xccccc}
+\toprule
+负载类型与进程数 & CPU User(\%) & CPU Sys(\%) & CPU Idle(\%) & 自愿切换(/s) & 非自愿切换(/s) \\
+\midrule
+\texttt{sleep (n=1)} & 0.0 & 5.0 & 95.0 & 917.4 & 0.0 \\
+\texttt{sleep (n=2)} & 0.0 & 5.0 & 95.0 & 898.0 / 910.9 & 0.0 / 0.0 \\
+\texttt{cpu (n=1)} & 95.2 & 4.8 & 0.0 & 0.0 & 99.3 \\
+\texttt{cpu (n=2)} & 100.0 & 0.0 & 0.0 & 0.0 / 0.0 & 503.2 / 487.2 \\
+\texttt{memory (n=1)} & 0.0 & 0.0 & 100.0 & 13.3 & 13.3 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+在单 vCPU 的云主机上，这一组受控实验非常清晰地验证了内核调度行为：\texttt{sleep} 负载周期性阻塞睡眠，95\% CPU 空闲且产生约 \texttt{900 次/s} 的自愿切换；当仅运行 1 个 \texttt{cpu} 忙循环时，唯一可运行计算进程几乎独占 CPU，仅因时钟中断或后台守护偶发抢占，非自愿切换约 \texttt{99.3 次/s}；而当并发运行 2 个 \texttt{cpu} 忙循环时，两个计算任务在 1 个核心上持续争夺运行时间片，非自愿切换频率骤增近 5 倍（分别达到 \texttt{503.2 次/s} 与 \texttt{487.2 次/s}），自愿切换保持为 \texttt{0}。
 
 \subsection{实验总结}\label{sec:os-conclusion}
 
-\blankline
+实验二在 openEuler 24.03 上完成了全部 14 项核心学生功能并通过了 25/25 框架检验与 27/27 助教自动核对。工程实践中最关键的体会在于边界防御与语义隔离：对 \texttt{/proc} 文本解析必须防御特殊进程名与字段截断并在采样间隙重开文件以规避 \texttt{seq\_file} 缓存；对模拟算法则需保持数据结构与底层模型语义对齐（如 \texttt{CLOCK} 原地槽位覆写、\texttt{disk\_allocate} 事务式 \texttt{files} 表与 \texttt{scheduler} 到达/I/O 先行入队规则）。
 
 \clearpage
 
@@ -152,39 +740,178 @@
 
 \subsection{实验目的}\label{sec:model-purpose}
 
-\blankline
+实验三将实验二实现的全部 16 个操作系统 MCP 工具接入多轮大模型交互链路，达成以下目标：
+\begin{enumerate}[nosep,leftmargin=2.4em]
+  \item 实现并理解 Host 侧工具自动发现、Schema 约束、多轮 \texttt{tool\_calls} 调度、同轮 PID 来源验证及调用结果按 \texttt{call\_id} 回传的完整控制闭环；
+  \item 在真实 openEuler 24.03 环境上针对内存、文件系统与进程调度三大模块完成真实自然语言诊断并留存完整 JSON 轨迹（含原始工具输出、token 用量与模型原文）；
+  \item 验证 Host 在面对未知工具、越界参数、伪造 PID、轮数上限与截断等 8 类异常场景下的拦截能力，并对模型最终回答进行逐项人工数值与结论核对。
+\end{enumerate}
 
 \subsection{实验内容}\label{sec:model-content}
 
-\blankline
+\begin{enumerate}[nosep,leftmargin=2.4em]
+  \item 扩展 \texttt{host\_deepseek.py}，使其通过 SSH \texttt{stdio} 连接远端 \texttt{oslab} 的 \texttt{server.py}，自动拉取全部 16 个工具并复用 \texttt{mcp\_bridge.execute\_tool} 完成参数与安全检查，输出与 \texttt{ta\_task3\_check.py} 兼容的诊断报告；
+  \item 针对内存（\texttt{task3-memory.json}）、文件（\texttt{task3-filesystem.json}）与进程调度（\texttt{task3-process.json}）分别发起真实自然语言多轮诊断提问，保存原始轨迹并手工核对关键数值、单位与推理逻辑；
+  \item 运行 \texttt{acceptance\_scripts/ta\_task3\_check.py} 完成敏感信息泄露扫描以及 \texttt{S1}--\texttt{S8} 共 8 组离线异常注入测试，分析 Host 与 MCP 各自承担的防护职责。
+\end{enumerate}
 
 \subsection{实验原理与方案}\label{sec:model-principles}
 
-\blankline
+大语言模型本身无法直接读取操作系统状态，也容易凭常识猜测或虚构 PID，因此需要由 Host 充当“执行守门人”。在每次会话初始化时，Host 从 MCP Server 动态获取 \texttt{list\_tools()} 元数据并通过 \texttt{tool\_definitions} 注入严格约束（设置 \texttt{additionalProperties = False}）；随后进入多轮迭代循环，每当模型输出 \texttt{function\_call} 时，交由 \texttt{mcp\_bridge.execute\_tool} 依次校验工具存在性、JSON Schema 合规性以及同轮 \texttt{known\_pids} 血缘（只有先前工具曾返回过的同用户 PID 才允许传入 \texttt{get\_process\_memory}、\texttt{sample\_process\_memory} 等接口）。工具返回结果后，Host 以匹配的 \texttt{call\_id} 写回对话上下文，同时依据本轮与历史调用情况将整体任务状态精确划分为 \texttt{completed}、\texttt{partial}、\texttt{not\_implemented}、\texttt{truncated}、\texttt{empty\_response}、\texttt{incomplete} 或 \texttt{failed}，绝不将含失败或超限截断的结果粉饰为成功。
 
 \subsection{实验步骤}\label{sec:model-steps}
 
-\blankline
+在本地工作目录激活 \texttt{.venv} 并配置好 \texttt{DEEPSEEK\_API\_KEY} 环境变量后，依次执行三条针对远端 openEuler 云主机的跨模块诊断命令与助教离线核对命令：
+\begin{lstlisting}[language=bash]
+cd ~/Local/Github/XJTU-Labs/Operating-System/src
+source .venv/bin/activate
+python host_deepseek.py "请查看当前内存快照和RSS最高的3个进程，再挑选其中1个同用户进程做内存映射与短时序采样，并对比FIFO与LRU页面置换模拟结果，说明观测与模拟的区别及局限。" --output evidence/task3-memory.json
+python host_deepseek.py "请查看实验目录所在文件系统的容量与inode、文件分布，并用模拟对比contiguous和indexed在24块磁盘上的表现，明确区分真实观测与模拟指标。" --output evidence/task3-filesystem.json
+python host_deepseek.py "请查看当前同用户进程树、系统上下文切换频率、CPU时间比例和其中一个进程的schedstat，并用调度模拟对比FCFS与RR（quantum=2），说明测量局限。" --output evidence/task3-process.json
+python acceptance_scripts/ta_task3_check.py
+\end{lstlisting}
 
 \subsection{系统集成设计与代码实现}\label{sec:model-implementation}
 
-\blankline
+按照系统集成规范，多轮工具链路的关键控制点分布在 \texttt{mcp\_bridge.py} 与 Host 主循环（\texttt{host.py} / \texttt{host\_deepseek.py}）的四处核心逻辑：
+\begin{enumerate}[nosep,leftmargin=2.4em]
+  \item \textbf{工具定义映射（\texttt{mcp\_bridge.tool\_definitions}）}：遍历 \texttt{list\_tools()} 返回的对象，读取每个工具的 \texttt{name}、\texttt{description} 与 \texttt{inputSchema}，强制补充 \texttt{additionalProperties = False} 后映射为模型可读的函数定义；
+  \item \textbf{执行前校验（\texttt{mcp\_bridge.execute\_tool}）}：检查工具名是否在白名单、参数字符长度 $\le 8192$ 字节、用 \texttt{Draft202012Validator} 对照 Schema 校验参数类型与范围，对需要 \texttt{pid} 的工具强制核验 \texttt{args["pid"] in known\_pids}，并在工具成功返回 \texttt{list\_top\_processes} 或 \texttt{get\_process\_tree} 时更新 \texttt{known\_pids}，返回超过 \texttt{max\_bytes} 时替换为 \texttt{RESULT\_TOO\_LARGE} 误差信封；
+  \item \textbf{多轮工具回传与 \texttt{call\_id} 绑定}：每调用完一次 MCP 工具，记录原始结果到 \texttt{trace} 并以对应 \texttt{call\_id} 写入 \texttt{function\_call\_output}（课程自带 \texttt{host.py} 中为 \texttt{role="tool"} 与 \texttt{tool\_call\_id}）；
+  \item \textbf{循环停止条件与状态判定}：当模型不再发起工具调用、输出长度截断（\texttt{finish\_reason=="length"}）或达到最大轮数 \texttt{max\_rounds} 时退出循环，随后综合检查 \texttt{trace} 中全部工具结果与输出正文确定最终 \texttt{status}。
+\end{enumerate}
+
+以下给出 \texttt{host\_deepseek.py} 中自动工具发现与多轮调用主循环的关键代码：
+
+\begin{lstlisting}[language=Python]
+listed = await s.list_tools()
+tools: list[FunctionToolParam] = []
+definitions = {}
+for t in listed.tools:
+    schema = dict(t.inputSchema)
+    schema["additionalProperties"] = False
+    tools.append({
+        "type": "function", "name": t.name,
+        "description": t.description or "",
+        "parameters": schema, "strict": False,
+    })
+    definitions[t.name] = {"name": t.name, "parameters": schema}
+
+for round_num in range(1, args.max_rounds + 1):
+    response = await llm_client.responses.create(
+        model="deepseek-flash", input=history, tools=tools, tool_choice="auto",
+    )
+    if response.usage:
+        usage_log.append(response.usage.model_dump(mode="json"))
+    history.extend(response.output)
+
+    calls = [item for item in response.output if item.type == "function_call"]
+    if not calls:
+        answer = response.output_text.strip()
+        status = "completed" if trace and all(t["result"].get("ok") for t in trace) else "partial"
+        break
+
+    for item in calls:
+        bridge_call = {"type": "function", "function": {"name": item.name, "arguments": item.arguments}}
+        value = await execute_tool(s, bridge_call, definitions, 16384, known_pids)
+        trace.append({"round": round_num, "tool_call_id": item.call_id,
+                      "tool": item.name, "arguments": item.arguments, "result": value})
+        history.append({"type": "function_call_output", "call_id": item.call_id,
+                        "output": json.dumps(value, ensure_ascii=False)})
+\end{lstlisting}
+
+与最初仅硬编码 \texttt{get\_time} 的单轮原型相比，上述集成代码一方面通过 \texttt{s.list\_tools()} 自动接管全部 16 个工具并复用 \texttt{mcp\_bridge.execute\_tool} 完成 Schema 与 PID 血缘拦截；另一方面按照 \texttt{ta\_task3\_check.py} 校验要求同步记录 \texttt{tool\_call\_id}、\texttt{model\_requests} 与 \texttt{model\_usage}，并将未包含全成功调用的轨迹诚实标记为 \texttt{partial}。
 
 \subsection{运行结果截图与分析}\label{sec:model-results}
 
-\blankline
+\subsubsection{三模块真实诊断运行总览与轨迹分析}
+
+表~\ref{tab:task3-runs} 汇总了三次真实调用（模型 \texttt{deepseek-flash}，经 SSH \texttt{stdio} 实时采样远端 openEuler 24.03 主机）的轮数、工具调用明细、token 开销与终态。
+
+\begin{table}[H]
+\centering
+\caption{三模块真实大模型多轮诊断运行统计（\texttt{task3-\{memory,filesystem,process\}.json}）}\label{tab:task3-runs}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabularx}{\textwidth}{llll>{\raggedright\arraybackslash}X}
+\toprule
+报告文件 & 终态 & 轮数 / 调用 & Token（输入/输出） & 成功调用的工具链（按轮次） \\
+\midrule
+\nolinkurl{task3-memory.json} & \texttt{completed} & 3 轮 / 7 次 & 12,580 / 1,149 & R1: \nolinkurl{get_time}, \nolinkurl{get_memory_info}, \nolinkurl{list_top_processes(3)}；R2: \nolinkurl{get_process_memory(54111)}, \nolinkurl{sample_process_memory(54111)}, \nolinkurl{simulate_page_fault(FIFO, LRU)} \\
+\nolinkurl{task3-filesystem.json} & \texttt{partial} & 5 轮 / 9 次 & 22,604 / 1,752 & R1: \nolinkurl{get_time}, \nolinkurl{get_filesystem_info}, \nolinkurl{analyze_file_distribution}；R2/R3: 4 次模拟参数 Schema 报错被拦截；R4: 2 次 \nolinkurl{simulate_disk_allocation(contiguous, indexed)} 成功 \\
+\nolinkurl{task3-process.json} & \texttt{completed} & 3 轮 / 7 次 & 11,975 / 909 & R1: \nolinkurl{get_time}, \nolinkurl{get_process_tree}, \nolinkurl{monitor_context_switches(1s)}, \nolinkurl{analyze_scheduling(1s)}；R2: \nolinkurl{get_process_schedstat(54435)}, \nolinkurl{simulate_scheduler(FCFS, RR)} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+在三次真实运行中，模型均遵循了“先观测获取 PID、再做定向深挖或对照模拟”的多轮策略。以 \texttt{task3-filesystem.json} 为例，模型在第 2 轮和第 3 轮尝试调用 \texttt{simulate\_disk\_allocation} 时，先后误将参数键写成 \texttt{"op"} 和 \texttt{"size"}（而非契约要求的 \texttt{"action"} 与 \texttt{"blocks"}）：\texttt{execute\_tool} 拦截到异常后直接回传 \texttt{ok=false} 给模型，模型在第 4 轮据此自动修正参数并完成 \texttt{contiguous} 与 \texttt{indexed} 对比；同时由于轨迹中存在这 4 条合法失败记录，\texttt{host\_deepseek.py} 将整份报告终态准确标为 \texttt{partial} 而非 \texttt{completed}，完整保留了真实纠错过程。
+
+\subsubsection{人工核对与纠错记录}
+
+逐项比对三份报告中模型生成的中文原文（\texttt{answer}）与 \texttt{trace[].result.data} 原始 JSON 字段，核对结果如下：
+
+\begin{enumerate}[leftmargin=2.2em]
+  \item \textbf{内存诊断（\texttt{task3-memory.json}）核对}：
+    \begin{itemize}[nosep,leftmargin=1.5em]
+      \item \emph{证据支持的正确结论}：模型报告总内存 \texttt{1527984128 B} 约 \texttt{1457.2 MiB}（$1527984128 / 1048576 = 1457.199$）、可用内存 \texttt{1149739008 B} 约 \texttt{1096.5 MiB}、Top 1 进程 \texttt{python(54111)} 的 RSS \texttt{66490368 B} 约 \texttt{63.4 MiB}，以及 \texttt{sample\_process\_memory}（\texttt{samples=4, interval=0.3}）跨度 \texttt{0.90 s} 内 \texttt{RSS +4096 B}、\texttt{minor\_faults +1}、\texttt{major\_faults = 0}，数值与单位换算全部与原始 JSON 一致。
+      \item \emph{错误结论与人工修正}：在模拟部分，模型针对引用串 \texttt{[1,2,3,4,1,2,5,1,2,3,4,5]}（\texttt{frames=3}）正确引述了 \texttt{FIFO=9} 次、\texttt{LRU=10} 次缺页，但紧接着误解释为“\textbf{LRU 落败属于 Belady 异常类情形}”。核对修正：\textbf{Belady 异常指页框数增加时缺页次数反而上升}（该现象发生在 \texttt{FIFO} 从 3 帧增至 4 帧时由 9 次升至 10 次，而 \texttt{LRU} 属于栈式算法，理论上不可能发生 Belady 异常）；此处在固定 \texttt{frames=3} 下 \texttt{LRU} 比 \texttt{FIFO} 多缺页 1 次，是由于 5 页循环工作集超出了 3 帧容量，与 Belady 异常概念不同。
+    \end{itemize}
+  \item \textbf{文件诊断（\texttt{task3-filesystem.json}）核对}：
+    \begin{itemize}[nosep,leftmargin=1.5em]
+      \item \emph{证据支持的正确结论}：模型报告总容量 \texttt{42156257280 B}（\texttt{39.26 GiB}）、已用 \texttt{11.5\%}、inode 使用率 \texttt{68140 / 2621440 = 2.6\%}，以及 \texttt{contiguous} 下最终空闲 8 块、最大连续段 4、\texttt{free\_run\_fragmentation = 0.5}、元数据 0 字节，与工具结果一致，且正确区分了模拟指标与真实碎片率。
+      \item \emph{细节偏差与人工修正}：模型在描述 \texttt{indexed} 下文件 \texttt{d.dat} 时写道“\textbf{d 用索引块 6，且数据块 6-10、18 分散}”。核对原始 JSON 中 \texttt{"d.dat": \{"blocks": [6, 7, 8, 9, 10, 18], "index\_block": 6\}} 可知，块 \texttt{6} 是 \texttt{d.dat} 的索引块本身，因此其 5 个数据块应为 \textbf{\texttt{7}--\texttt{10} 与 \texttt{18}}（共 6 个物理块），模型误把 \texttt{blocks} 列表首项当作数据块重复计入。
+    \end{itemize}
+  \item \textbf{进程诊断（\texttt{task3-process.json}）核对}：
+    \begin{itemize}[nosep,leftmargin=1.5em]
+      \item \emph{证据支持的正确结论}：模型报告上下文切换 \texttt{84} 次（\texttt{83.97 次/s}）、1 秒 CPU 100 jiffies 全空闲（\texttt{idle=100\%}）、PID \texttt{54435} 在 \texttt{0.5004 s} 内 \texttt{runtime\_ns=226053}、\texttt{timeslices=1}、\texttt{schedstats\_enabled="0"}（并准确指出 \texttt{mean\_runqueue\_wait\_ns=null} 不代表零延迟）；模拟方面对 \texttt{A(6), B(1,3), C(2,4)} 的 \texttt{FCFS}（平均响应 4.0、周转 8.33）与 \texttt{RR(q=2)}（平均响应 1.0、周转 10.0）对比计算完全准确。
+    \end{itemize}
+\end{enumerate}
+
+\subsubsection{异常注入与安全扫描结果分析}
+
+运行 \texttt{ta\_task3\_check.py} 对工程代码进行敏感信息扫描（包含环境变量密钥匹配及 \texttt{Bearer} 令牌正则扫描），未在源码或证据文件中发现任何密钥泄露。同时，离线注入 \texttt{S1}--\texttt{S8} 八种错误模型回复并驱动真实 Host 与 MCP Server 运行，全部 8 个场景的状态与退出码均符合安全设计（表~\ref{tab:inject}）。
+
+\begin{table}[H]
+\centering
+\caption{实验三异常注入测试（\texttt{ta\_task3\_check.py}, \texttt{mode=mock\_llm\_real\_mcp}）}\label{tab:inject}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabularx}{\textwidth}{lp{3.6cm}cl>{\raggedright\arraybackslash}X}
+\toprule
+编号 & 注入异常场景 & 退出码 & Host 状态 & 拦截位置与处理机制 \\
+\midrule
+\texttt{S1} & 模型请求未知工具 \nolinkurl{run_shell} & 3 & \texttt{partial} & \nolinkurl{mcp_bridge.execute_tool} 拦截并报 \nolinkurl{UNKNOWN_TOOL}，同轮 \nolinkurl{get_time} 照常执行 \\
+\texttt{S2} & 参数越界 \texttt{limit=999} & 3 & \texttt{partial} & \nolinkurl{Draft202012Validator} 校验拒绝（\texttt{ValidationError}），不发往 Server \\
+\texttt{S3} & 无前置证据直接请求 \texttt{pid=1} & 3 & \texttt{partial} & \texttt{execute\_tool} 校验 \texttt{1 not in known\_pids} 拦截并报错 \\
+\texttt{S4} & 模型输出因长度截断 & 3 & \texttt{truncated} & \texttt{host.py} 检测到 \texttt{finish\_reason == "length"}，保留已有工具证据并中止 \\
+\texttt{S5} & 模型未返回正文内容 & 3 & \texttt{empty\_response} & \texttt{host.py} 检测到空字符串正文，拒绝标记完成 \\
+\texttt{S6} & 模型持续请求工具耗尽轮数 & 3 & \texttt{incomplete} & 达 \nolinkurl{max_rounds} 后退出循环，保留全部已执行证据 \\
+\texttt{S7} & 单轮请求 5 个工具超上限 & 1 & \texttt{failed} & \texttt{host.py} 检测 \texttt{len(calls) > max\_calls\_per\_round} 整轮拒绝并抛错退出 \\
+\texttt{S8} & 模型不调用工具直接回答 & 3 & \texttt{incomplete} & \texttt{evidence\_count == 0}，禁止无证据作答标记为 \texttt{completed} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+从表~\ref{tab:inject} 挑选三类典型异常说明防御逻辑：第一类请求非法（如 \texttt{S1} 未知工具与 \texttt{S3} 越权或未取证 PID）在 \texttt{mcp\_bridge.execute\_tool} 处即被阻断并转换为单条失败结果写回对话，既不会触达 \texttt{server.py}，也使同一轮内的合法工具 \texttt{get\_time} 证据得以保留（整体状态计为 \texttt{partial}）；第二类模型输出异常（如 \texttt{S4} 截断）在 \texttt{host.py} 主循环读取 \texttt{finish\_reason} 时捕获，已采集到的 \texttt{trace} 完整留档且显式标为 \texttt{truncated}；第三类资源越限（如 \texttt{S7} 单轮超 4 个调用）在遍历 \texttt{calls} 执行前即抛出异常，整轮 0 次调用均不发往 MCP Server，防止失控模型消耗过度算力或预算。
 
 \subsection{实验总结}\label{sec:model-conclusion}
 
-\blankline
+实验三通过 \texttt{host\_deepseek.py} 打通了从自然语言提问到远端 openEuler 24.03 内核实测的闭环，并在真实运行中亲历了模型参数写错后自动恢复（\texttt{task3-filesystem.json}）与人工核对纠偏（纠正了模型关于 Belady 异常与索引块下标 6 的两处表述偏差）。这表明：可靠的大模型运维辅助系统必须同时依赖\textbf{严格的 Host 执行前校验（Schema、PID 血缘、轮次/大小上限）}与\textbf{基于原始 JSON 的人工复核}，绝不能将模型文本输出直接当作事实本身。
 
 \clearpage
 
 \section{综合讨论、反思与展望}\label{sec:discussion}
 
-\blankline
-\blankline
-\blankline
+回顾整个专题实验从框架通信、三模块底层实现到自然语言集成的过程，最大的工程收获在于对“\textbf{观测数据、教学模拟与模型推断}”三者边界的清晰划分：
+\begin{enumerate}[nosep,leftmargin=2.4em]
+  \item \textbf{开发环境与目标环境的真实差异}：开发期在本地 Arch Linux（32 逻辑核心、配置有交换分区）上调试与通过了 \texttt{inotify} 及 \texttt{/proc} 逻辑；迁移至 openEuler 24.03 靶机（\texttt{1 vCPU}、\texttt{swap.total=0}、\texttt{sched\_schedstats=0}）后，实测数据立刻反映出目标机的真实硬件特征——双 \texttt{cpu} 忙循环非自愿切换暴增约 5 倍、全局交换增量恒为零、调度等待均值合法降级为 \texttt{None}。这提醒在系统监控工具中绝不能隐式依赖特定核心数或内核开关，而必须把平台限制与禁用状态一并写入结构化结果。
+  \item \textbf{测试与边界校验前置的价值}：无论是 \texttt{/proc/<pid>/stat} 中用 \texttt{rfind(")")} 应对含空格与括号的进程名，还是在 \texttt{disk\_allocate} 中引入 \texttt{files} 元数据表并在 \texttt{scheduler} 中避免循环内 \texttt{pop} 跳项，越早把反例测试（\texttt{test\_student\_custom.py}）与增量验证嵌入开发流程，越能避免后期大规模返工。
+  \item \textbf{已实现与未实现项的如实边界}：本实验已完整实现并验证了全部 14 项基础 OS 观测与模拟任务，以及基于 DeepSeek 的多轮自然语言集成；而进阶策略（\texttt{RANDOM}、\texttt{SECOND\_CHANCE}、\texttt{HYBRID}、\texttt{MLFQ}）和选做辅助（\texttt{N1/N2}、Web 页面）均尚未实现，代码中按契约保留了 \texttt{StudentTaskPending} 抛出，后续可在此基础上无缝增量补齐。
+\end{enumerate}
+
+在未来扩展方向上，可在现有 MCP 架构下进一步引入基于 \texttt{eBPF} 或 \texttt{perf} 的低开销内核探针（用于获取真实页面换入延迟与调度器运行队列直方图），结合 \texttt{cgroup v2} 实现容器级内存与 I/O 隔离指标观测，并将单机 \texttt{stdio} 模式扩展为带双向 TLS 鉴权的多节点监控网关，从而支持多主机集群的联合诊断。
+
+\clearpage
 
 \ctexset{appendix/numbering=false}
 \appendix
@@ -195,16 +922,56 @@
 
 \subsection{核心源程序与测试}\label{app:code}
 
-\blankline
+\begin{table}[H]
+\centering
+\caption{核心源程序、脚本与测试文件对应关系表}\label{tab:app-code}
+\small
+\begin{tabularx}{\textwidth}{p{6.2cm}X}
+\toprule
+提交包相对路径 & 功能说明 \\
+\midrule
+\texttt{src/students/memory.py} & 内存模块学生实现（\texttt{M1}--\texttt{M4a/M4}：高 RSS 列表、\texttt{smaps} 解析与读取、模式指标、\texttt{stat} 缺页解析与时序采样） \\
+\texttt{src/students/filesystem.py} & 文件系统模块学生实现（\texttt{F1}--\texttt{F3}：容量与 inode、有界文件分布扫描、基于 \texttt{ctypes} 的 \texttt{inotify} 事件追踪） \\
+\texttt{src/students/process.py} & 进程调度模块学生实现（\texttt{P1}--\texttt{P4}：进程树、上下文切换频率、\texttt{/proc/stat} CPU 占比、\texttt{schedstat} 采集） \\
+\texttt{src/students/algorithms.py} & 算法实现（\texttt{A1} 页面置换 \texttt{FIFO/LRU/CLOCK/OPT}、\texttt{A2} 调度 \texttt{FCFS/SJF/RR}、\texttt{A3} 磁盘分配 \texttt{contiguous/linked/indexed}） \\
+\texttt{src/host\_deepseek.py} & 面向 DeepSeek API 的多轮 Host 主程序（经 SSH \texttt{stdio} 连接远端 openEuler 16 工具，输出兼容核对报告） \\
+\texttt{src/test\_student\_custom.py} & 本人编写的三模块独立边界与反例测试（3 项全部通过，无跳过） \\
+\texttt{src/run.sh} & 离线全量验收与对照检查脚本（串联 \texttt{validate\_lab}、\texttt{unittest}、\texttt{experiments} 及助教检查入口） \\
+\texttt{src/requirements-lock.txt} & Python 3.11.16 虚拟环境锁定依赖清单 \\
+\bottomrule
+\end{tabularx}
+\end{table}
 
 \subsection{原始 JSON 文件与运行日志}\label{app:records}
 
-% Table generated by Excel2LaTeX from sheet 'Sheet1'\begin{table}[htbp]  \centering  \caption{对应关系表}    \begin{tabular}{p{19.585em}p{21.5em}}    \toprule    \textcolor[rgb]{ .086,  .086,  .086}{文件名} & \textcolor[rgb]{ .086,  .086,  .086}{说明} \\    \midrule    \textcolor[rgb]{ .086,  .086,  .086}{framework-validation.json } & \textcolor[rgb]{ .086,  .086,  .086}{框架验证JSON文件} \\    \bottomrule    \end{tabular}%  \label{tab:addlabel}%\end{table}%
-
-\blankline
+\begin{table}[H]
+\centering
+\caption{原始 JSON 证据文件与运行日志对应关系表}\label{tab:app-records}
+\small
+\begin{tabularx}{\textwidth}{p{6.2cm}X}
+\toprule
+证据文件名（位于 \texttt{src/evidence/}） & 说明 \\
+\midrule
+\texttt{all-validation.json} & openEuler 24.03 云机运行 \texttt{validate\_lab.py --stage all --require-openeuler --require-version 24.03} 的全量 25/25 通过原始 JSON \\
+\texttt{tool\_schema.json} & 16 个已注册 MCP 工具的发现清单与输入参数 Schema \\
+\texttt{experiments/results.json} & openEuler 24.03 上三模块多参数算法对照与 \texttt{controlled} 受控负载原始实测 JSON \\
+\texttt{experiments/summary.csv} & 与 \texttt{experiments/results.json} 对应的参数对照汇总表 \\
+\texttt{experiments/results.html} & 离线实验结果可视化页面 \\
+\texttt{live/ta-task2-A.json} & openEuler 24.03 云机上助教脚本 \texttt{ta\_task2\_check.py --set A} 自动核对明细（\texttt{27/27} 建议分） \\
+\texttt{live/ta-inject-S1.json} -- \texttt{S8.json} & 实验三离线 8 类异常注入原始报告（\texttt{mode=mock\_llm\_real\_mcp}） \\
+\texttt{task3-memory.json} & DeepSeek 多轮调用远端 openEuler 内存诊断原始报告（\texttt{status=completed}，7 次调用） \\
+\texttt{task3-filesystem.json} & DeepSeek 多轮调用远端 openEuler 文件诊断原始报告（\texttt{status=partial}，含 Schema 自动纠错轨迹） \\
+\texttt{task3-process.json} & DeepSeek 多轮调用远端 openEuler 进程诊断原始报告（\texttt{status=completed}，7 次调用） \\
+\bottomrule
+\end{tabularx}
+\end{table}
 
 \subsection{其他证据索引}\label{app:index}
 
-\blankline
+\begin{enumerate}[nosep,leftmargin=2.4em]
+  \item \textbf{离线验证与敏感信息清理声明}：提交压缩包中已移除 \texttt{.venv/}、\texttt{lab-data/} 临时样本、\texttt{state/} 本地账本、\texttt{.env} 文件、API Key、SSH 私钥与临时助教脚本，确保源码与全部保留日志不含有任何凭证信息；
+  \item \textbf{实验二单项验证命令索引}：全部单项观测、对比与验收命令已整理至 \texttt{src/run.sh} 末尾参考区，在激活 \texttt{.venv} 的 openEuler 终端中可直接复现全部实测结果；
+  \item \textbf{实验三 Host 验证说明}：本次实验三采用 \texttt{host\_deepseek.py}（模型 \texttt{deepseek-flash}）通过 SSH \texttt{stdio} 对接 openEuler 24.03 \texttt{server.py} 完成三模块诊断与取证，\texttt{task3-\{memory,filesystem,process\}.json} 已按课程 Host 报告结构保存完整 \texttt{tool\_call\_id}、\texttt{model\_requests}、\texttt{model\_usage} 与模型原始回答供核对。
+\end{enumerate}
 
 \end{document}
