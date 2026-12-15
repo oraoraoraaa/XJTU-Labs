@@ -1,0 +1,31 @@
+=== Task 1b ===
+qnn samples=8 seed=0x00000aef checksum=0x55357a77
+class histogram: 0 1 0 2 1 0 0 0 0 4
+system.accel.jobs                                   0                       # 收到的命令次数 (Count)
+system.accel.jobs                                  16                       # 收到的命令次数 (Count)
+system.accel.jobs                                   0                       # 收到的命令次数 (Count)
+=== Task 1c ===
+== cpu=timing qnn_accel
+qnn samples=8 seed=0x00000aef checksum=0x55357a77
+class histogram: 0 1 0 2 1 0 0 0 0 4
+system.accel.jobs                                   0                       # 收到的命令次数 (Count)
+system.accel.jobs                                  16                       # 收到的命令次数 (Count)
+system.accel.jobs                                   0                       # 收到的命令次数 (Count)
+== cpu=timing qnn_accel_nofence
+qnn samples=8 seed=0x00000aef checksum=0x55357a77
+class histogram: 0 1 0 2 1 0 0 0 0 4
+system.accel.jobs                                   0                       # 收到的命令次数 (Count)
+system.accel.jobs                                  16                       # 收到的命令次数 (Count)
+system.accel.jobs                                   0                       # 收到的命令次数 (Count)
+== cpu=o3 qnn_accel
+qnn samples=8 seed=0x00000aef checksum=0x55357a77
+class histogram: 0 1 0 2 1 0 0 0 0 4
+system.accel.jobs                                   0                       # 收到的命令次数 (Count)
+system.accel.jobs                                  16                       # 收到的命令次数 (Count)
+system.accel.jobs                                   0                       # 收到的命令次数 (Count)
+== cpu=o3 qnn_accel_nofence
+qnn samples=8 seed=0x00000aef checksum=0xf4568400
+class histogram: 0 0 0 0 0 0 0 0 8 0
+system.accel.jobs                                   0                       # 收到的命令次数 (Count)
+system.accel.jobs                                  16                       # 收到的命令次数 (Count)
+system.accel.jobs                                   0                       # 收到的命令次数 (Count)

@@ -1,0 +1,6 @@
+system.accel.bytesRead                         820352                       # 加速器自己搬进来的字节数 (Byte)
+system.accel.lineReads                          12848                       # 加速器发出的访存请求个数 (Count)
+system.mem_ctrl.readReqs                           30                       # Number of read requests accepted (Count)
+system.mem_ctrl.dram.bytesRead::total            1920                       # Number of bytes read from this memory (Byte)
+system.membus.snoops                            12848                       # Total snoops (Count)
+system.membus.snoopTraffic                     820352                       # Total snoop traffic (Byte)

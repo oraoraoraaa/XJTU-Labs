@@ -1,0 +1,4 @@
+simTicks                                    550797000                       # Number of ticks simulated (Tick)
+system.cpu.numCycles                          1101594                       # Number of cpu cycles simulated (Cycle)
+system.cpu.dcache.overallAccesses::total      1641306                       # number of overall (read+write) accesses (Count)
+system.cpu.icache.overallAccesses::total         4545                       # number of overall (read+write) accesses (Count)

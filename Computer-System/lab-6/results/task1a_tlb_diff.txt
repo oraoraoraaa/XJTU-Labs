@@ -1,0 +1,33 @@
+--- gem5/src/arch/riscv/tlb.cc	2026-12-15 22:14:57
++++ gem5/src/arch/riscv/tlb.cc.patched	2026-12-15 22:14:57
+@@ -596,12 +596,27 @@
+          */
+         Addr vaddr = getValidAddr(req->getVaddr(), tc, mode);
+ 
+-        Addr paddr;
+-        if (!p->pTable->translate(vaddr, paddr))
++        /* ---- cssys 实验六：让 SE 模式认识 uncacheable 页 -----------------
++           gem5 的 x86/ARM 在 SE 模式下会把页表项里的 Uncacheable 位传给
++           访存请求，RISC-V 这条路径漏了——它只调 translate() 取物理地址，
++           把页属性整个丢掉了。少了这一步会出两类错：
++
++             UNCACHEABLE 没设 -> 写 GO 停在 L1 出不去，读 STATUS 命中旧值；
++             STRICT_ORDER 没设 -> 乱序核会把读 STATUS 投机到写 GO 前面执行。
++                 两条访问地址不同(0x28 vs 0x20)，LSQ 的访存序违例检查只看
++                 地址重叠，抓不到这一次；于是"等算完"被静默跳过。
++
++           x86 对设备内存一律是 UNCACHEABLE | STRICT_ORDER，我们照抄。
++           lookup() 一次同时拿到物理页号和页属性，比原来还少查一次表。 */
++        const EmulationPageTable::Entry *pte = p->pTable->lookup(vaddr);
++        if (!pte)
+             return std::make_shared<GenericPageTableFault>(req->getVaddr());
+ 
+-        req->setPaddr(paddr);
++        if (pte->flags & EmulationPageTable::Uncacheable)
++            req->setFlags(Request::UNCACHEABLE | Request::STRICT_ORDER);
+ 
++        req->setPaddr(pte->paddr + p->pTable->pageOffset(vaddr));
++
+         return NoFault;
+     }
+ }

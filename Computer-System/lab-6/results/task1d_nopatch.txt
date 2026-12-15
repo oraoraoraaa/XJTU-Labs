@@ -1,0 +1,12 @@
+== nopatch cpu=timing
+qnn samples=8 seed=0x00000aef checksum=0xf4568400
+class histogram: 0 0 0 0 0 0 0 0 8 0
+system.accel.jobs                                   0                       # 收到的命令次数 (Count)
+system.accel.jobs                                   0                       # 收到的命令次数 (Count)
+system.accel.jobs                                   0                       # 收到的命令次数 (Count)
+== nopatch cpu=o3
+qnn samples=8 seed=0x00000aef checksum=0xf4568400
+class histogram: 0 0 0 0 0 0 0 0 8 0
+system.accel.jobs                                   0                       # 收到的命令次数 (Count)
+system.accel.jobs                                   0                       # 收到的命令次数 (Count)
+system.accel.jobs                                   0                       # 收到的命令次数 (Count)

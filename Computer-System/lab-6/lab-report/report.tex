@@ -1,0 +1,481 @@
+\documentclass[12pt,a4paper,fontset=mac]{ctexart}
+\usepackage[margin=2.2cm]{geometry}
+\usepackage{graphicx,booktabs,amsmath,float,xcolor,listings}
+\usepackage{longtable,array,caption}
+\usepackage[hidelinks]{hyperref}
+\setCJKmonofont{PingFang SC}
+\graphicspath{{images/}}
+\setlength{\emergencystretch}{2em}
+\setlength{\parskip}{0.25em}
+\renewcommand{\arraystretch}{1.18}
+\captionsetup{font=small,labelfont=bf}
+\lstset{language=C++,basicstyle=\ttfamily\footnotesize,
+ keywordstyle=\color{blue!70!black},commentstyle=\color{green!40!black},
+ stringstyle=\color{orange!60!black},showstringspaces=false,breaklines=true,
+ breakatwhitespace=false,columns=fullflexible,keepspaces=true,frame=single,
+ tabsize=4,numbers=left,numberstyle=\tiny\color{gray},numbersep=6pt,
+ xleftmargin=1em,aboveskip=0.8em,belowskip=0.8em}
+
+\newcommand{\reporttitle}{实验六：软硬件协同 II——加速器集成}
+\newcommand{\subtask}{MMIO 正确性机制、Roofline 建模、Little 定律、批处理与片上缓存反转}
+\newcommand{\authname}{姓名}
+\newcommand{\authid}{学号}
+\newcommand{\class}{班级}
+
+\title{\reporttitle\\[0.4em]\large\subtask}
+\author{\small\authname：\underline{李祥熙}\quad
+\authid：\underline{2234412799}\quad\class：\underline{计算机2301}}
+\date{2026年12月15日}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+本实验基于 gem5 v25.0.0.1（RISC-V SE 模式，\texttt{gem5.opt} 编译时间戳 \texttt{Dec 15 22:17:01 2026}），围绕 \texttt{qnn}（8 样本，学号随机种子 \texttt{2799}，基线 \texttt{md5 = d21731525914db3f761429cf94934e79}，目标 \texttt{checksum = 0x55357a77}），将矩阵-向量点积引擎 \texttt{Dotp8Accel} 集成至系统总线并通过 \texttt{tlb.cc} 补丁打通硬件不可缓存与软件内存屏障协同路径。实验完成全部七项任务并揭示以下核心结论：（1）硬件 \texttt{Request::UNCACHEABLE | Request::STRICT\_ORDER} 与软件 \texttt{fence ow, ir} 缺一不可——缺少 TLB 补丁时 \texttt{system.accel.jobs = 0}，乱序核缺少 \texttt{fence} 时虽发出 16 条命令（\texttt{jobs = 16}）仍读回相同错误校验 \texttt{0xf4568400}，且均源自软件驱动未按 RVWMO 保序而非模拟器缺陷；（2）批大小 \texttt{batch=1} 算术强度 $I = 0.9911\ \text{MAC/Byte}$，在 \texttt{pe=32} 下 \texttt{l2bus} 有效饱和带宽达 $21.191\ \text{B/cycle}$（理论 $32$ 的 $66.22\%$）、\texttt{membus} 达 $12.710\ \text{B/cycle}$（理论 $16$ 的 $79.44\%$），整机较纯软件 \texttt{qnn} 提速 $11.516\times$（$1\,102\,090 \to 95\,703$ 周期），扩展至 \texttt{pe=64} 因受带宽墙限制出现 $0.000\%$ 零收益；（3）Little 定律精确描述 \texttt{outstanding = 1, 2} 线性区带宽（相对误差 $0\%$--$2.88\%$），实测饱和推迟至 $N=8$（理论拐点 $N^*=3.73/4.14$）；（4）批处理 \texttt{batch=2} 将 \texttt{l2bus} 推入算力受限区（\texttt{accel\_stall\_frac} 从 $33.79\%$ 降至 $1.30\%$），取得全局最短周期 \textbf{83,937 拍}（加速 $13.130\times$）；（5）在最优点中 CPU 侧 \texttt{T\_CPU = 58,073} 拍已占 $69.19\%$ 成为 Amdahl 主瓶颈；当 L2 缩至 $32\text{--}64\text{ KiB}$（小于 99 KiB 权重）时，\texttt{l2bus} 因流式写分配诱发 $8\,911$ 次 L2 失效而慢于仅做 \texttt{snoop} 探测的 \texttt{membus}（期间 $T_{\text{CPU}}$ 恒定极差仅 $1.51\%$）；同时 \texttt{membus} 在 256 KiB L2 下读取的 820 KB 数据几乎全经片上一致性 \texttt{snoop} 获取而非访问 DRAM。
+\end{abstract}
+
+\clearpage
+\tableofcontents
+\newpage
+
+\section{实验环境、工具验证与任务 1：MMIO 通路与正确性}
+
+\subsection{实验基准校验与构建元数据}
+\begin{itemize}
+  \item \textbf{随机种子与基线校验：}统一使用 \texttt{--bench-args "8 2799"}（十六进制 \texttt{0x00000aef}）；基线程序 \texttt{bench/bin/riscv/qnn} 哈希验证：
+  \texttt{MD5 (../bench/bin/riscv/qnn) = d21731525914db3f761429cf94934e79}，期望校验和 \texttt{checksum=0x55357a77}（\texttt{class histogram: 0 1 0 2 1 0 0 0 0 4}）。
+  \item \textbf{\texttt{gem5.opt} 编译时间戳：}\texttt{-rwxr-xr-x 1 rinalic staff 51M Dec 15 22:17:01 2026}（\texttt{gem5/build/RISCV/gem5.opt}）。
+\end{itemize}
+
+\subsection{任务 1a：RISC-V TLB 页属性补丁分析（\texttt{tlb.cc diff}）}
+通过比较原版未打补丁与打补丁后的 \texttt{gem5/src/arch/riscv/tlb.cc}，导出统一补丁差异如下：
+
+\begin{lstlisting}[language=,caption={results/task1a\_tlb\_diff.txt：RISC-V SE 模式 TLB 页属性传递补丁}]
+--- gem5/src/arch/riscv/tlb.cc	2026-12-15 22:14:57
++++ gem5/src/arch/riscv/tlb.cc.patched	2026-12-15 22:14:57
+@@ -596,12 +596,27 @@
+          */
+         Addr vaddr = getValidAddr(req->getVaddr(), tc, mode);
+ 
+-        Addr paddr;
+-        if (!p->pTable->translate(vaddr, paddr))
++        /* ---- cssys 实验六：让 SE 模式认识 uncacheable 页 -----------------
++           ... */
++        const EmulationPageTable::Entry *pte = p->pTable->lookup(vaddr);
++        if (!pte)
+             return std::make_shared<GenericPageTableFault>(req->getVaddr());
+ 
+-        req->setPaddr(paddr);
++        if (pte->flags & EmulationPageTable::Uncacheable)
++            req->setFlags(Request::UNCACHEABLE | Request::STRICT_ORDER);
+ 
++        req->setPaddr(pte->paddr + p->pTable->pageOffset(vaddr));
++
+         return NoFault;
+     }
+ }
+\end{lstlisting}
+
+\begin{enumerate}
+  \item \textbf{净修改行数与 \texttt{lookup()} 替代 \texttt{translate()} 的作用：}去除注释块后，原代码删去 2 行（\texttt{Addr paddr;} 与 \texttt{translate()} 调用及 \texttt{req->setPaddr(paddr);} 共 3 处删除），新增 5 行有效 C++ 代码（共增 19 行含 12 行说明注释，净变化为 $+17$ 行、有效逻辑净增 $+3$ 行）。原接口 \texttt{pTable->translate(vaddr, paddr)} 在内部调用页表查找后仅拷贝物理页号而丢弃 \texttt{flags}；改用 \texttt{pTable->lookup(vaddr)} 直接返回页表项指针 \texttt{pte}，从而能在\textbf{一次查表}中同时读取 \texttt{pte->flags} 并通过 \texttt{pte->paddr + pageOffset(vaddr)} 构造物理地址，无需第二次查表。
+  \item \textbf{\texttt{UNCACHEABLE}、\texttt{STRICT\_ORDER} 作用及不可省略 \texttt{fence} 的原因：}
+  \texttt{Request::UNCACHEABLE} 指示存储系统对设备映射页完全绕过各级 Cache（防止写 \texttt{GO} 停留在 L1D 脏行、读 \texttt{STATUS} 命中 L1D 旧值）；\texttt{Request::STRICT\_ORDER} 标记该访存请求为强序不可合并/不可乱序转发（效仿 \texttt{x86/tlb.cc} 规范）。\textbf{设置 \texttt{STRICT\_ORDER} 后依然绝对不能省略软件侧 \texttt{fence ow, ir} 指令！}正如下文任务 1c 所实证：在 \texttt{tlb.cc} 已设置 \texttt{STRICT\_ORDER} 的前提下，省略软件屏障的 \texttt{qnn\_accel\_nofence} 在 \texttt{--cpu o3} 上照样出错！原因是 \texttt{o3} 核内将 \texttt{GO} 写请求缓存在 Store Queue 直到指令提交才外发，而后续不同地址的 \texttt{STATUS} 读指令（\texttt{0x28} vs \texttt{0x20}）在前端重命名/LSQ 尚未经完整内存屏障阻断时，仍可能越过未发射的设备写优先进入流水发射阶段并提前完成读取；因此硬件页属性与软件内存屏障分别守护通路不同阶段，缺一不可。
+\end{enumerate}
+
+\subsection{任务 1b--1d：功能验收、缺 \texttt{fence} 乱序对照与无 TLB 补丁对比}
+\textbf{任务 1b 命令行（\texttt{out/lab6/t1}）：}
+\begin{lstlisting}[language=,numbers=none,basicstyle=\ttfamily\scriptsize,aboveskip=0.2em,belowskip=0.2em]
+gem5/build/RISCV/gem5.opt --outdir=out/lab6/t1 framework/cssys_se.py \
+  --cmd bench/bin/riscv/qnn_accel --options "8 2799" --cpu o3 --accel l2bus --accel-pe 32
+\end{lstlisting}
+输出 \texttt{qnn samples=8 seed=0x00000aef checksum=0x55357a77}、\texttt{class histogram: 0 1 0 2 1 0 0 0 0 4}（\texttt{system.accel.jobs = 16}），与实验一至五基线逐位一致，验收通过。
+
+\textbf{任务 1c（2×2 矩阵，\texttt{out/lab6/nf\_*\_*}）与任务 1d（无 TLB 补丁对比，\texttt{out/lab6/nopatch\_*}）：}所有原始校验和输出完整见表~\ref{tab:t1cd}。
+
+\begin{table}[H]\centering\footnotesize\setlength{\tabcolsep}{4pt}
+\caption{任务 1c（含补丁 2×2）与任务 1d（无 TLB 补丁）原始 \texttt{checksum} 与 \texttt{system.accel.jobs} 对照表}\label{tab:t1cd}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{lllp{5.8cm}lr}\toprule
+实验 & CPU 模型 & 可执行文件 & 原始 \texttt{checksum} 输出 & 原始 \texttt{histogram} & \texttt{accel.jobs} \\\midrule
+1c & \texttt{--cpu timing} & \texttt{qnn\_accel}（含 \texttt{fence}） & \texttt{qnn samples=8 seed=0x00000aef checksum=0x55357a77} & \texttt{0 1 0 2 1 0 0 0 0 4}（正确） & 16 \\
+1c & \texttt{--cpu timing} & \texttt{qnn\_accel\_nofence} & \texttt{qnn samples=8 seed=0x00000aef checksum=0x55357a77} & \texttt{0 1 0 2 1 0 0 0 0 4}（正确） & 16 \\
+1c & \texttt{--cpu o3} & \texttt{qnn\_accel}（含 \texttt{fence}） & \texttt{qnn samples=8 seed=0x00000aef checksum=0x55357a77} & \texttt{0 1 0 2 1 0 0 0 0 4}（正确） & 16 \\
+1c & \texttt{--cpu o3} & \texttt{qnn\_accel\_nofence} & \texttt{qnn samples=8 seed=0x00000aef checksum=0xf4568400} & \texttt{0 0 0 0 0 0 0 0 8 0}（错误） & \textbf{16} \\\midrule
+1d & \texttt{--cpu timing} & \texttt{qnn\_accel}（无 TLB 补丁） & \texttt{qnn samples=8 seed=0x00000aef checksum=0xf4568400} & \texttt{0 0 0 0 0 0 0 0 8 0}（错误） & \textbf{0} \\
+1d & \texttt{--cpu o3} & \texttt{qnn\_accel}（无 TLB 补丁） & \texttt{qnn samples=8 seed=0x00000aef checksum=0xf4568400} & \texttt{0 0 0 0 0 0 0 0 8 0}（错误） & \textbf{0} \\\bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{enumerate}
+  \item \textbf{任务 1c 第 3 问：}2×2 表中\textbf{仅有 \texttt{--cpu o3 + qnn\_accel\_nofence} 这一格}的 \texttt{checksum} 出现错误（\texttt{0xf4568400}，全部 8 个样本均退化输出第 8 类）。
+  \item \textbf{为何 \texttt{timing} 无 \texttt{fence} 正确而 \texttt{o3} 出错：}\texttt{timing} 顺序核严格按程序顺序逐条发射访存并等待响应，因此写 \texttt{GO} 必定先送达设备后才会发出读 \texttt{STATUS}；而 \texttt{o3} 乱序核中写 \texttt{GO}（\texttt{0x20}）与读 \texttt{STATUS}（\texttt{0x28}）访问不重叠的两个地址，LSQ 的地址相关性检查仅检测同地址读写冲突，放行后续 \texttt{STATUS} 读指令越过仍在存储缓冲等待的 \texttt{GO} 写指令提前到达空闲加速器，立即读回空闲状态 0 并继续读取尚未写回结果的 \texttt{out[]} 数组。
+  \item \textbf{\texttt{volatile} 为何无法防范该错误：}\texttt{volatile} 仅对\textbf{编译器}生效，禁止编译器删除、合并或编译期重排这组 MMIO 访存；但编译器不自动插入硬件屏障，一旦二进制进入乱序处理器动态调度窗口，硬件照样可跨越不重叠地址乱序发射，故必须显式写入 RISC-V \texttt{fence ow, ir}。
+  \item \textbf{（必答）这是程序缺陷而非模拟器缺陷：}依据 RISC-V 弱内存一致性模型（RVWMO）规范，架构本身明确不保证两条不相关地址的 \texttt{store} 与后续 \texttt{load} 在全局设备侧的可见顺序；需要保序时规范要求驱动程序显式插入 \texttt{fence ow, ir}。\texttt{o3} 暴露此问题恰证明 gem5 忠实实现了 RVWMO 硬件行为，缺漏在驱动软件代码。
+  \item \textbf{实验与验收必须建立的校验机制：}由于两类错误均静默吞掉同步而不报错崩溃，必须建立\textbf{端到端黄金输出校验（如与参考 \texttt{checksum} 一票否决式逐位比对）并在高乱序核模型下强制执行回归功能测试}，绝不能只跑性能指标或只用顺序核验收功能。
+  \item \textbf{任务 1d（8--10 问）对比分析：}未打 TLB 补丁时无论 \texttt{timing} 还是 \texttt{o3}，\texttt{system.accel.jobs} 均为 \textbf{0}（加速器一条命令都没收到，因 MMIO 写被缓存在 L1D 脏行中）；而任务 1c（\texttt{o3 + nofence}）的 \texttt{jobs = 16}（写请求全数成功送达，只是读序颠倒跳过等待）。两类物理机制完全相反的错误却产生了\textbf{一模一样的外部错误结果 \texttt{0xf4568400}}（因全零初始化的缓冲区触发相同 \texttt{argmax} 行为），因此单凭外部 \texttt{checksum} 无法区分二者，必须依赖内部统计计数 \texttt{system.accel.jobs}（0 vs 16）才能精确定位根因——简言之：\textbf{1c 由核心 LSQ 跨地址投机读序错乱触发（仅 \texttt{o3}），1d 由 RISC-V SE 模式 TLB 未传递 \texttt{UNCACHEABLE} 页属性致 MMIO 请求落入 Cache 触发（\texttt{timing} 与 \texttt{o3} 均必现）}。
+\end{enumerate}
+
+\section{任务 2：仿真前理论计算与 Roofline 预测（\texttt{batch = 1}）}
+
+以下全部推导在运行任务 3 仿真前基于网络拓扑与 \texttt{gem5/src/mem/XBar.py} 源码完成（不依赖实测值反推）：
+\begin{enumerate}
+  \item \textbf{乘加运算次数：}单样本执行两层全连接 $784 \times 128 + 128 \times 10 = 100\,352 + 1\,280 =$ \textbf{101,632 次} MAC；输入 8 个样本（\texttt{--bench-args "8 2799"}）共执行 $8 \times 101\,632 =$ \textbf{813,056 次} MAC。
+  \item \textbf{加速器搬运字节数（\texttt{batch = 1}）：}每层需读取权重矩阵 $A$ 与输入激活向量 $B$：第一层 $100\,352 + 784 = 101\,136\ \text{B}$，第二层 $1\,280 + 128 = 1\,408\ \text{B}$；单样本合计 $102\,544\ \text{B}$，8 个样本合计 $8 \times 102\,544 =$ \textbf{820,352 字节}。
+  \item \textbf{理论算术强度 $I$：}$I = \frac{813\,056}{820\,352} \approx \mathbf{0.9911\ \text{MAC/Byte}}$。
+  \item \textbf{gem5 总线理论位宽（源码位置：\texttt{gem5/src/mem/XBar.py}）：}
+  \begin{itemize}
+    \item 第 160--162 行 \texttt{class L2XBar(CoherentXBar)}：\texttt{width = 32}（\textbf{32 字节/周期}，256-bit）；
+    \item 第 185--187 行 \texttt{class SystemXBar(CoherentXBar)}（即 \texttt{membus}）：\texttt{width = 16}（\textbf{16 字节/周期}，128-bit）。
+  \end{itemize}
+  \item \textbf{2×4 Roofline 理论吞吐预测表（$P = \min(P_{\max}, B_{\max} \times I)$）：}在 $I = 0.9911$ 下，\texttt{l2bus} 理论带宽顶峰为 $32 \times 0.9911 = 31.72\ \text{MAC/cycle}$，\texttt{membus} 为 $16 \times 0.9911 = 15.86\ \text{MAC/cycle}$。预测结果见表~\ref{tab:t2_pred}：
+  \begin{table}[H]\centering\small
+  \caption{任务 2 第 5 问：仿真前 Roofline 理论吞吐率预测（单位：MAC/周期）}\label{tab:t2_pred}
+  \resizebox{\textwidth}{!}{%
+  \begin{tabular}{lcccc}\toprule
+  挂载位置 \textbackslash\ 阵列 \texttt{pe} & \texttt{pe=8} & \texttt{pe=16} & \texttt{pe=32} & \texttt{pe=64} \\\midrule
+  \texttt{l2bus}（$B_{\max}=32$） & $\min(8, 31.72)=\mathbf{8.00}$ & $\min(16, 31.72)=\mathbf{16.00}$ & $\min(32, 31.72)=\mathbf{31.72}$ & $\min(64, 31.72)=\mathbf{31.72}$ \\
+  \texttt{membus}（$B_{\max}=16$） & $\min(8, 15.86)=\mathbf{8.00}$ & $\min(16, 15.86)=\mathbf{15.86}$ & $\min(32, 15.86)=\mathbf{15.86}$ & $\min(64, 15.86)=\mathbf{15.86}$ \\\bottomrule
+  \end{tabular}}
+  \end{table}
+  \item \textbf{分叉挡位预测：}仅按理论峰值推导，\texttt{pe=8} 与 \texttt{pe=16} 下两条挂载点预测几乎相等（$16.00$ vs $15.86$），预计从 \textbf{\texttt{pe = 32}} 开始 \texttt{l2bus}（$31.72$）与 \texttt{membus}（$15.86$）才会呈现显著差距。（实际若考虑实测协议效率使 $B_{\max}<16$，则可能在 \texttt{pe=16} 就提前发生明显分叉——留待任务 3 检验。）
+\end{enumerate}
+
+\section{核心实验结果与系统级深度分析（任务 3--6）}
+
+\subsection{任务 3：挂载点与算力扫描（\texttt{lab6\_where\_pe}）}
+\begin{lstlisting}[language=,numbers=none,basicstyle=\ttfamily\scriptsize,aboveskip=0.2em,belowskip=0.2em]
+python3 framework/sweep.py --name lab6_where_pe --bench qnn_accel --bench-args "8 2799" \
+  --base "--cpu o3" --vary accel=l2bus,membus --vary accel-pe=8,16,32,64 --jobs 8
+\end{lstlisting}
+全部 8 点唯一校验和输出为 \texttt{qnn samples=8 seed=0x00000aef checksum=0x55357a77}。完整实测与任务 2 预测并排见表~\ref{tab:t3_data} 与图~\ref{fig:f1}。
+
+\begin{table}[H]\centering\footnotesize\setlength{\tabcolsep}{3.5pt}
+\caption{任务 3：挂载点 × PE 算力扫描实测表（\texttt{lab6\_where\_pe.csv}）与任务 2 预测并排对比}\label{tab:t3_data}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{lr|rr|rrrrrrr}\toprule
+挂载点 & \texttt{pe} & \texttt{P\_pred} & \texttt{accel\_macs/c} & \texttt{insts} & \texttt{cycles} & \texttt{ipc} & \texttt{accel\_job\_cyc} & \texttt{accel\_B/c} & \texttt{stall\_frac} & \texttt{job\_frac} \\\midrule
+\texttt{l2bus} & 8 & 8.00 & 7.955 & 85,362 & 159,201 & 0.536 & 102,210 & 8.026 & 0.33\% & 64.20\% \\
+\texttt{l2bus} & 16 & 16.00 & 15.818 & 85,362 & 108,392 & 0.788 & 51,401 & 15.960 & 0.67\% & 47.42\% \\
+\texttt{l2bus} & 32 & 31.72 & 21.003 & 85,362 & 95,703 & 0.892 & 38,712 & \textbf{21.191} & 33.79\% & 40.45\% \\
+\texttt{l2bus} & 64 & 31.72 & 21.003 & 85,362 & 95,703 & 0.892 & 38,712 & 21.191 & 66.63\% & 40.45\% \\\midrule
+\texttt{membus} & 8 & 8.00 & 7.920 & 85,362 & 160,021 & 0.533 & 102,664 & 7.991 & 0.57\% & 64.16\% \\
+\texttt{membus} & 16 & 15.86 & 12.594 & 85,362 & 121,917 & 0.700 & 64,560 & 12.707 & 20.61\% & 52.95\% \\
+\texttt{membus} & 32 & 15.86 & 12.597 & 85,362 & 121,901 & 0.700 & 64,544 & \textbf{12.710} & 59.95\% & 52.95\% \\
+\texttt{membus} & 64 & 15.86 & 12.597 & 85,362 & 121,901 & 0.700 & 64,544 & 12.710 & 79.65\% & 52.95\% \\\bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{figure}[H]\centering
+\includegraphics[width=0.98\textwidth]{fig1_where_pe.png}
+\caption{任务 3 挂载点 × PE 扫描：(a) 理论峰值预测 vs 实测有效算力；(b) ROI 总周期（虚线为未卸载 CPU 部分约 5.7 万拍）；(c) \texttt{accel\_stall\_frac} 受限域分段判据。}\label{fig:f1}
+\end{figure}
+
+\begin{enumerate}
+  \item \textbf{实测与任务 2 预测对比：}在算力未饱和的 \texttt{l2bus pe=8, 16}（$7.955, 15.818$ vs $8.00, 16.00$）与 \texttt{membus pe=8}（$7.920$ vs $8.00$）上，实测仅因启动延迟 \texttt{start\_latency=10} 拍等小头略低于理论值，吻合极佳；偏差集中出现在带宽饱和处：\texttt{l2bus pe=32, 64} 饱和于 \textbf{21.003}（低于理论 $31.72$），\texttt{membus pe=16, 32, 64} 饱和于 \textbf{12.597}（低于理论 $15.86$），并且实际分叉在 \texttt{pe=16} 就提前出现（$108\,392$ vs $121\,917$ 周期），因实际总线上存在协议头尾、逐包请求/snoop 握手与 L2/DRAM 排队间隙，未能跑满理想理论峰值。
+  \item \textbf{算力扩容提速幅度：}
+  \texttt{l2bus}：\texttt{8->16} 缩短 $31.92\%$（$1.469\times$），\texttt{16->32} 缩短 $11.71\%$（$1.133\times$），\textbf{\texttt{32->64} 变化为 $0.000\%$（同为 $95\,703$ 拍，无明显差别）}；
+  \texttt{membus}：\texttt{8->16} 缩短 $23.81\%$（$1.313\times$），\texttt{16->32} 仅差 $16$ 拍即 \textbf{$-0.013\%$（小于 $0.1\%$ 噪声阈值，无明显差别）}，\texttt{32->64} 变化 $0.000\%$。说明一旦触及各自挂载点的有效带宽天花板，继续扩大 \texttt{pe} 对总执行时间再无任何助益。
+  \item \textbf{（必答）按 \texttt{accel\_stall\_frac} 划分受限区：}依据表~\ref{tab:t3_data} 与图~\ref{fig:f1}(c)：
+  \begin{itemize}
+    \item \textbf{算力受限区（\texttt{accel\_stall\_frac < 1\%}）：}\texttt{l2bus (pe=8, 16)}（$0.33\%, 0.67\%$）与 \texttt{membus (pe=8)}（$0.57\%$）——数据供给充裕，乘加阵列几乎全程满载。
+    \item \textbf{带宽受限区（\texttt{accel\_stall\_frac > 20\%}）：}\texttt{l2bus (pe=32, 64)}（$33.79\%, 66.63\%$）与 \texttt{membus (pe=16, 32, 64)}（$20.61\%, 59.95\%, 79.65\%$）——总线有效带宽低于 \texttt{pe} 吞吐胃口，乘加器有 $20\%\text{--}80\%$ 的周期在饥饿等数据。
+  \end{itemize}
+  \item \textbf{实测饱和带宽与达成率：}\texttt{l2bus} 实测最大 \texttt{accel\_bytes\_per\_cycle = 21.191 B/cycle}，占 \texttt{L2XBar} 理论 $32\text{ B/cycle}$ 的 \textbf{66.22\%}；\texttt{membus} 最大 \textbf{12.710 B/cycle}，占 \texttt{SystemXBar} $16\text{ B/cycle}$ 的 \textbf{79.44\%}。未能达到 $100\%$ 源自：64 B 请求必须等待与 L2 缓存访问延迟、snoop 一致性过滤响应延迟、每条 64 B 包传完后的总线仲裁气泡，以及 16 次独立作业各自包含 \texttt{startLatency = 10} 拍冷启动和零头行。
+  \item \textbf{\texttt{l2bus, pe=32} 整机加速比与瓶颈判断：}相对实验五同种子软件基线 \texttt{qnn}（$1\,102\,090$ 周期），$95\,703$ 周期取得了 \textbf{11.516 倍} 总加速比！此时 \texttt{accel\_job\_frac = 38,712 / 95,703 = 40.45\%}，意味着未卸载的 CPU 部分（$56\,991$ 拍，\textbf{59.55\%}）已经超越加速器本身成为系统主要时间瓶颈。
+  \item \textbf{（必答）指令缩减与 \texttt{ipc} 反而大幅下降的两个层面解释：}引入加速器后动态指令数从 $5\,800\,766$ 骤减 $67.95\times$ 至 $85\,362$，但 \texttt{ipc} 却从 $5.263$ 跌至 $0.892$（总加速 $11.516\times$）：
+  \textbf{第一层（同步空转分母稀释）：}CPU 阻塞读 \texttt{STATUS} 导致 ROB 排空并白白陪跑 $38\,712$ 个完整停顿周期（占总时间 $40.45\%$），仅提交 $0$ 条额外计算指令，直接拉低表观 IPC；
+  \textbf{第二层（扣除加速器后的真实 CPU IPC 同样较低）：}即使剔除全部 $38\,712$ 拍空转，剩余纯 CPU 区间（$T_{\text{CPU}} = 56\,991$ 拍）执行 $85\,362$ 条指令的真实 IPC 也仅为 $85\,362 / 56\,991 =$ \textbf{1.498}，远低于基线的 $5.263$！因为原先高并行可重叠的大规模向量乘加已经被抽空交给加速器，剩下的几乎全是不好并行的代码：伪随机数状态链（\texttt{rng\_i8}）、依赖链紧密的 \texttt{requantize()}、逐层写回后再做的 \texttt{argmax}、以及 16 次无法缓存重排的 \texttt{uncacheable + fence} MMIO 串行交互开销。
+\end{enumerate}
+
+\subsection{任务 4：未完成请求数与 Little 定律（\texttt{lab6\_out}）}
+\begin{lstlisting}[language=,numbers=none,basicstyle=\ttfamily\scriptsize,aboveskip=0.2em,belowskip=0.2em]
+python3 framework/sweep.py --name lab6_out --bench qnn_accel --bench-args "8 2799" \
+  --base "--cpu o3 --accel-pe 64" --vary accel=l2bus,membus --vary accel-outstanding=1,2,4,8,16,32 --jobs 12
+\end{lstlisting}
+（12 点全数校验通过 \texttt{checksum=0x55357a77}）。数据汇总见表~\ref{tab:t4_data} 与图~\ref{fig:f2}。
+
+\begin{table}[H]\centering\footnotesize\setlength{\tabcolsep}{4pt}
+\caption{任务 4：未完成请求队列深度与 Little 定律拟合误差表（\texttt{pe=64, lab6\_out.csv}）}\label{tab:t4_data}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{rr|rrrrrr}\toprule
+挂载点 & \texttt{outstanding} & \texttt{cycles} & \texttt{accel\_job\_cyc} & \texttt{实测 B/c} & \texttt{Little 预测 B/c} & \texttt{未饱和预测误差} & \texttt{stall\_frac} \\\midrule
+ & 1 & 201,261 & 144,270 & 5.686 & 5.686 & 0.00\% & 91.04\% \\
+ & 2 & 131,201 & 74,210 & 11.054 & 11.372 & +2.88\% & 82.58\% \\
+\texttt{l2bus} & 4 & 100,129 & 43,138 & 19.017 & 22.745 & +19.60\% & 70.03\% \\
+($L=11.26$) & 8 & \textbf{95,703} & 38,712 & \textbf{21.191} & (触及 $B_{\max}$ 饱和) & — & 66.63\% \\
+($N^*=3.73$) & 16 & 95,703 & 38,712 & 21.191 & 21.191 & — & 66.63\% \\
+ & 32 & 95,703 & 38,712 & 21.191 & 21.191 & — & 66.63\% \\\midrule
+ & 1 & 324,293 & 266,936 & 3.073 & 3.073 & 0.00\% & 95.08\% \\
+ & 2 & 191,009 & 133,652 & 6.138 & 6.146 & +0.14\% & 90.17\% \\
+\texttt{membus} & 4 & 126,409 & 69,052 & 11.880 & 12.293 & +3.47\% & 80.98\% \\
+($L=20.83$) & 8 & \textbf{121,901} & 64,544 & \textbf{12.710} & (触及 $B_{\max}$ 饱和) & — & 79.65\% \\
+($N^*=4.14$) & 16 & 121,903 & 64,544 & 12.710 & 12.710 & — & 79.66\% \\
+ & 32 & 121,903 & 64,544 & 12.710 & 12.710 & — & 79.66\% \\\bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{figure}[H]\centering
+\includegraphics[width=0.96\textwidth]{fig2_little_law.png}
+\caption{任务 4 Little 定律验证：(a) 有效带宽随 \texttt{outstanding} 变化折线图；(b) 线性放大图显示排队瞬态与尾部排空使实测饱和推迟至 $N=8$。}\label{fig:f2}
+\end{figure}
+
+\begin{enumerate}
+  \item \textbf{平均往返延迟 $L$ 反推与来源解释：}以 $N=1$ 串行往返实测带宽计算：$L_{\text{l2bus}} = 64 / 5.686 =$ \textbf{11.26 周期}，而 $L_{\text{membus}} = 64 / 3.073 =$ \textbf{20.83 周期}。两者相差约 $9.57$ 周期，根源在于：挂在 \texttt{l2bus} 上可直接查询 L2（命中延迟短且无须经系统总线的多拍跨级仲裁）；而挂在 \texttt{membus}（即 \texttt{SystemXBar}）上，每次请求都要先经过高延迟系统总线前端/转发阶段（\texttt{XBar.py} 设 \texttt{SystemXBar} 为 $3+4+2=9$ 拍级别而 \texttt{L2XBar} 仅 $1+0+1=2$ 拍级）发起全局一致性 \texttt{snoop} 再向 L2 反向抽数或访问下级，造成端到端往返路径近乎翻倍。
+  \item \textbf{Little 定律在 $N=2, 4$ 处的精度评价：}未饱和区（$N=2$）拟合度极高：\texttt{l2bus} 预测 $11.372$ vs 实测 $11.054$ B/c（误差 $+2.88\%$），\texttt{membus} 预测 $6.146$ vs 实测 $6.138$ B/c（误差仅 $+0.14\%$）。临近拐点区（$N=4$）时误差扩大（\texttt{l2bus} 未限幅公式给出 $22.745$ vs $19.017$，误差 $+19.60\%$，\texttt{membus} $+3.47\%$），反映总线拥塞排队延迟开始随并发上升。
+  \item \textbf{理论饱和拐点 $N^*$ 与实测推迟原因：}由 $N^* = L \times B_{\max} / 64$ 算得：$N^*_{\text{l2bus}} = 11.26 \times 21.191 / 64 =$ \textbf{3.73}，$N^*_{\text{membus}} = 20.83 \times 12.710 / 64 =$ \textbf{4.14}；然而实测两条曲线在 $N=4$ 处均未完全达峰（分别只有峰值带宽的 $89.7\%$ 和 $93.5\%$），必须到 \textbf{$N = 8$} 才彻底趋平。原因有三：（i）16 次独立作业每次从 \texttt{inFlight=0} 冷启动并排空尾部，平均有效在途深度低于队列上限 $N$；（ii）总线仲裁互斥与偶发 L2 失效/bank 冲突使延迟 $L$ 呈方差分布而非均值常数，存在“脉冲抖动吸收空间”需要额外队列掩盖；（iii）2 的幂次取样粒度跳过了 $N=5\text{--}7$。
+  \item \textbf{超过拐点后变化：}当 \texttt{outstanding} 从 8 扩增到 16 和 32 时，\texttt{l2bus} 带宽纹丝不动在 $21.191\text{ B/c}$、\texttt{cycles} 锁定 $95\,703$；\texttt{membus} 稳定在 $12.710\text{ B/c}$、\texttt{cycles} 仅在 $121\,901 \to 121\,903$ 浮动 2 拍（$0.0016\%$，无明显差别）。
+  \item \textbf{（必答）架构设计决策：}\textbf{两条挂载点均应统一选择 \texttt{outstanding = 8}}。原因如下：不可选更小档 \texttt{4}——以 \texttt{membus} 为例，从 $8$ 退到 $4$ 总周期上升 $+3.70\%$（$121\,901 \to 126\,409$，\texttt{l2bus} 更是上升 $+4.62\%$ 损失明显）；同时绝不应选更大档 \texttt{16} 或 \texttt{32}——性能收益精确为 $0\%$，而按 \texttt{area.py} 模型每增加 1 项未完成请求缓冲区（MSHR CAM+目标队列）固定耗时费片 \textbf{1.5 A}，选 $N=16$ 或 $32$ 会白白浪费 $12\text{ A}$ 乃至 $36\text{ A}$ 的高功耗 CAM 面积而换不来半个周期缩短。
+\end{enumerate}
+
+\subsection{任务 5：利用批处理（\texttt{batch}）提升算术强度（\texttt{lab6\_batch}）}
+\begin{lstlisting}[language=,numbers=none,basicstyle=\ttfamily\scriptsize,aboveskip=0.2em,belowskip=0.2em]
+python3 framework/sweep.py --name lab6_batch --bench qnn_accel --bench-args "8 2799" \
+  --base "--cpu o3 --accel-pe 32" --vary bench=qnn_accel,qnn_accel_b2,qnn_accel_b4,qnn_accel_b8 \
+  --vary accel=l2bus,membus --jobs 8
+\end{lstlisting}
+\textbf{全 8 点黄金校验与自检：}全部 8 行日志（\texttt{out/sweeps/lab6\_batch/p000..p007/run.log}）均输出 \texttt{qnn samples=8 seed=0x00000aef checksum=0x55357a77}（与基线逐位一致，详见附录/表~\ref{tab:t5_data} 标注）；且 \texttt{batch=1, pe=32} 下 \texttt{l2bus}（$95\,703$）与 \texttt{membus}（$121\,901$）两行的总周期与任务 3 对应配置点完全逐位相等，自检通过。数据见表~\ref{tab:t5_data} 与图~\ref{fig:f3}。
+
+\begin{table}[H]\centering\scriptsize\setlength{\tabcolsep}{3pt}
+\caption{任务 5：批处理 \texttt{batch=1..8} × 挂载点完整实测表（\texttt{pe=32}，全部 8 行 \texttt{checksum=0x55357a77}）}\label{tab:t5_data}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{llrrrrrrrrrr}\toprule
+\texttt{batch} & \texttt{accel} & \texttt{insts} & \texttt{accel\_B} & \texttt{I} (MAC/B) & \texttt{B/cycle} & \texttt{P} (MAC/c) & \texttt{stall\_frac} & \texttt{T\_accel} & \texttt{T\_CPU} & \texttt{cycles} & \texttt{l1m / l2m} \\\midrule
+b1 (\texttt{qnn\_accel}) & \texttt{l2bus} & 85,362 & 820,352 & 0.9911 & 21.191 & 21.003 & 33.79\% & 38,712 & 56,991 & 95,703 & 785 / 30 \\
+b1 (\texttt{qnn\_accel}) & \texttt{membus} & 85,362 & 820,352 & 0.9911 & 12.710 & 12.597 & 59.95\% & 64,544 & 57,357 & 121,901 & 1,144 / 30 \\
+b2 (\texttt{qnn\_accel\_b2}) & \texttt{l2bus} & 85,502 & 413,824 & 1.9647 & 16.000 & 31.436 & 1.30\% & 25,864 & 58,073 & \textbf{83,937} & 954 / 53 \\
+b2 (\texttt{qnn\_accel\_b2}) & \texttt{membus} & 85,502 & 413,824 & 1.9647 & 12.711 & 24.974 & 21.27\% & 32,556 & 58,112 & 90,668 & 1,224 / 53 \\
+b4 (\texttt{qnn\_accel\_b4}) & \texttt{l2bus} & 85,354 & 210,560 & 3.8614 & 8.159 & 31.504 & 1.32\% & 25,808 & 59,259 & 85,067 & 1,502 / 98 \\
+b4 (\texttt{qnn\_accel\_b4}) & \texttt{membus} & 85,354 & 210,560 & 3.8614 & 8.070 & 31.161 & 2.19\% & 26,092 & 59,434 & 85,526 & 1,695 / 98 \\
+b8 (\texttt{qnn\_accel\_b8}) & \texttt{l2bus} & 85,263 & 108,928 & 7.4642 & 4.226 & 31.541 & 1.32\% & 25,778 & 62,446 & 88,224 & 2,573 / 189 \\
+b8 (\texttt{qnn\_accel\_b8}) & \texttt{membus} & 85,263 & 108,928 & 7.4642 & 4.184 & 31.228 & 2.20\% & 26,036 & 62,467 & 88,503 & 2,575 / 189 \\\bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{figure}[H]\centering
+\includegraphics[width=0.98\textwidth]{fig3_roofline_batch.png}
+\caption{任务 5：(a) 完整 Roofline 模型（含实测 \texttt{l2bus} 与 \texttt{membus} 斜线、\texttt{pe=32} 水平线及全部 8 实测点）；(b) \texttt{batch=1..8} 下 \texttt{T\_accel} + \texttt{T\_CPU} 拆分呈现的非单调 U 型曲线。}\label{fig:f3}
+\end{figure}
+
+\begin{enumerate}
+  \item \textbf{为何 \texttt{batch 1->2} 搬运量减半而 \texttt{accel\_job\_cycles} 未减半：}在 \texttt{l2bus} 上，\texttt{batch 1->2} 使总搬运字节 \texttt{accel\_bytes} 从 $820\,352$ 近似减半至 $413\,824$（$-49.56\%$），但 \texttt{accel\_job\_cycles} 仅从 $38\,712$ 降至 $25\,864$（$-33.19\%$）。这是因为在 $I=1.9647$ 下工作点撞上了计算阵列算力下界：$\text{总乘加次数} / \texttt{pe} = 813\,056 / 32 =$ \textbf{25,408 周期}！即使带宽翻倍或搬运量归零，32 个 MAC 单元算完 81.3 万次乘加物理上至少需要 $25\,408$ 拍（加上微小的启动与末尾余数恰好落于 $25\,864$ 拍），因此无法低于该算力下界而减半。（注：在 \texttt{batch=4, 8} 处 \texttt{accel\_bytes\_per\_cycle} 降至 $8.16$ 和 $4.23\text{ B/c}$ 是因为阵列被 $25\,408$ 拍算力封顶、总搬运分子暴缩所致，并非内存或总线带宽本身变慢。）
+  \item \textbf{（必答）不同 \texttt{batch} 下 \texttt{l2bus} vs \texttt{membus} 总周期差异与 Roofline 拐点解释：}
+  两条总线实测拐点分别为 $I^*_{\text{l2bus}} = 32 / 21.191 =$ \textbf{1.51 MAC/Byte}，$I^*_{\text{membus}} = 32 / 12.710 =$ \textbf{2.52 MAC/Byte}。\texttt{membus} 相对 \texttt{l2bus} 的周期差依次为：
+  \texttt{batch=1}（$I=0.9911 < 1.51$，均在带宽区）：\textbf{+27.37\%}（$121\,901$ vs $95\,703$）；
+  \texttt{batch=2}（$I=1.9647$ 落于 $1.51 < I < 2.52$，\texttt{l2bus} 已入算力区、\texttt{membus} 仍在带宽区）：\textbf{+8.02\%}（$90\,668$ vs $83\,937$）；
+  \texttt{batch=4}（$I=3.8614 > 2.52$，双双越过各自拐点进入算力区）：仅差 \textbf{+0.54\%}（$459$ 拍，主要由首次发包延迟差引起）；
+  \texttt{batch=8}（$I=7.4642 \gg 2.52$）：仅差 \textbf{+0.32\%}（$279$ 拍，差异微弱，高批处理下挂载点对性能几乎没有实质性影响）。
+  \textbf{一句话概括：}仅当负载算术强度位于窄带宽上限所限定的带宽受限区间内（特别是低于较快总线或落于双拐点夹缝之间 $I < I^*_{\text{membus}}$）时，“挂载位置的选择”才对性能产生决定性影响；一旦 $I$ 越过最慢总线的 Roofline 拐点 $I^*$ 进入算力受限水平段，两条挂载点性能趋同，位置选择几乎不再影响性能。
+  \item \textbf{\texttt{accel\_stall\_frac} 迁移含义：}在 \texttt{l2bus} 上，\texttt{batch 1->2} 使 \texttt{accel\_stall\_frac} 由 $33.79\%$ 锐减至 $1.30\%$，直观标识工作点沿横轴跨过 $I^*=1.51$，从左侧带宽受限斜线段迁移到右侧 \texttt{pe=32} 算力受限水平段。
+  \item \textbf{（必答）\texttt{batch 1..8} 的非单调倒转及原因拆解：}总周期 \texttt{cycles} 并\textbf{不单调下降}，而呈 U 型分布，性能最优点出现在 \textbf{\texttt{batch = 2, l2bus}}（$83\,937$ 周期）。原因在于将总耗时拆分为 $T_{\text{accel}}$ 与 $T_{\text{CPU}}$（表~\ref{tab:t5_data} 与图~\ref{fig:f3}(b)）：从 \texttt{batch=2} 增至 \texttt{4, 8} 时，因已经撞上算力下界 $25\,408$ 拍，$T_{\text{accel}}$ 冻结在 $25\,864 \to 25\,808 \to 25\,778$ 拍几乎毫无压缩；与此同时，$T_{\text{CPU}}$ 却反向上升：$58\,073 \to 59\,259 \to 62\,446$（\texttt{l2bus} 上增了 $+4\,373$ 拍）！尽管 \texttt{insts} 略微下降（减少了外层驱动循环次数，$85\,502 \to 85\,263$），但中间数组 \texttt{xbat[B][784]}、\texttt{hbat[B][128]} 与 \texttt{acc1[B][128]} 扩大 $B$ 倍使 L1D 失效（\texttt{l1d\_misses}: $954 \to 1\,502 \to 2\,573$）与 L2 失效（\texttt{l2\_misses}: $53 \to 98 \to 189$）呈倍增上升，CPU 侧写回/收集大批量中间缓冲引发更多访存停顿，最终反超 $T_{\text{accel}}$ 那微不足道的 $86$ 拍缩减而导致总耗时回升。
+\end{enumerate}
+
+\subsection{任务 6：三大系统级关键现象深度剖析}
+
+\subsubsection{6a：Amdahl 定律与瓶颈全面转移至 CPU 侧}
+选取任务 5 最优配置（\texttt{qnn\_accel\_b2 + --accel l2bus --accel-pe 32}，$83\,937$ 周期）：
+\begin{enumerate}
+  \item \textbf{时间拆分：}$T_{\text{加速器}} = \mathbf{25,864\ \text{周期}}$（占比 \textbf{30.81\%}）；$T_{\text{CPU}} = 83\,937 - 25\,864 = \mathbf{58,073\ \text{周期}}$（占比高达 \textbf{69.19\%}）。
+  \item \textbf{Amdahl 理论极限：}若将加速器时间无限加速压缩到 0 周期，ROI 仍剩余 \textbf{58,073 周期}；相对当前最优点最多只能再加速 $83\,937 / 58\,073 =$ \textbf{1.445 倍}；相对纯软件基线 \texttt{qnn}（$1\,102\,090$）的总加速比绝对理论上限为 $1\,102\,090 / 58\,073 =$ \textbf{18.978 倍}（当前已兑现 $13.130\times$，达到天花板的 $69.2\%$）。
+  \item \textbf{$T_{\text{CPU}}$ 内容拆解（对照 \texttt{bench/src/qnn.c}）：}包含未卸载的四块工作：（i）每样本生成 784 字节输入向量的伪随机函数 \texttt{rng\_i8()}；（ii）两层间激活重排与非线性操作——循环读入 \texttt{acc1[b][j]} 加偏置并执行 \texttt{requantize()}（右移 10 位、ReLU 截断并存回 \texttt{hbat}）；（iii）第二层累加偏置、十选一 \texttt{argmax} 比较以及计算 \texttt{checksum = checksum * 31u + cls}；（iv）\texttt{accel\_layer()} 内 8 次写 MMIO 配置寄存器、\texttt{fence ow, ir} 排空写缓冲以及对 \texttt{STATUS} 的阻塞访问唤醒延迟。
+  \item \textbf{（必答）两类优化方案及在 Amdahl 意义上的本质区别：}
+  \begin{itemize}
+    \item \textbf{方案 A（改造同步机制实现 CPU-加速器双缓冲重叠，如非阻塞轮询/中断 + Ping-Pong 缓冲）：}保留相同硬件计算算力，让 CPU 生成下批样本或对前批 \texttt{requantize} 时与正在运行的 $T_{\text{accel}}$ 并行隐藏。此方案只是在\textbf{逼近当前 Amdahl 上界}（把原本不重叠的 $25\,864$ 拍尽量藏进 $58\,073$ 拍中，总耗时下探接近 $58\,073$ 拍，相对当前 $83\,937$ 最大加速逼近 $\mathbf{1.445\times}$），却依然无法压穿 $58\,073$ 拍的天花板。
+    \item \textbf{方案 B（进一步将重计算逻辑如 \texttt{requantize} / \texttt{argmax} 与 RNG 搬移至硬件内联流）：}直接把原本卡在 $T_{\text{CPU}}$ 中的串行数据清洗与片上写回融合进加速器尾端逻辑，假设能消去占 $T_{\text{CPU}}$ 主力的 $60\%$--$80\%$ 激活与搬运工作量（$T_{\text{CPU}}$ 压至 $15\,000\text{--}20\,000$ 拍），总时间可压至 $40\,000\text{--}46\,000$ 拍（整体突破 $24\times\text{--}27\times$ 相对基线加速），其本质在于通过扩充硬件边界直接消减串行分母，\textbf{从根本上抬高了整个系统的 Amdahl 理论加速比上界}！
+  \end{itemize}
+\end{enumerate}
+
+\subsubsection{6b：L2 容量不足时的挂载点性能反转（\texttt{lab6\_l2}）}
+\textbf{动手前预先猜测（查看实测前独立写下）：}在查看 \texttt{lab6\_l2.csv} 前直觉认为：当 L2 容量缩水到 32 KiB 装不下 99 KB 权重时，挂载在 \texttt{l2bus} 上的加速器大量流式读请求会把共享的 L2 冲刷干净，导致 \textbf{CPU 侧因 L2 缓存污染遭遇大量失效而明显变慢（即猜测 $T_{\text{CPU}}$ 剧增导致 \texttt{l2bus} 输掉）}。
+
+现在对比实测结果，全部 10 点校验通过 \texttt{checksum=0x55357a77}，完整拆分数据见表~\ref{tab:t6b_data} 与图~\ref{fig:f4}：
+\begin{lstlisting}[language=,numbers=none,basicstyle=\ttfamily\scriptsize,aboveskip=0.2em,belowskip=0.2em]
+python3 framework/sweep.py --name lab6_l2 --bench qnn_accel --bench-args "8 2799" \
+  --base "--cpu o3 --accel-pe 32" --vary accel=l2bus,membus --vary l2-size=32kB,64kB,128kB,256kB,512kB --jobs 10
+\end{lstlisting}
+
+\begin{table}[H]\centering\footnotesize\setlength{\tabcolsep}{4pt}
+\caption{任务 6b：不同 L2 容量下挂载点性能反转与全部 10 点 $T_{\text{CPU}}$ 拆分验证（\texttt{lab6\_l2.csv}）}\label{tab:t6b_data}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{llrrrrrrr}\toprule
+挂载点 & \texttt{l2-size} & \texttt{cycles} & $T_{\text{加速器}}$ & $T_{\text{CPU}}$ & \texttt{accel\_B/c} & \texttt{stall\_frac} & \texttt{l2\_misses} & \texttt{dram\_bytes} \\\midrule
+\texttt{l2bus} & 32kB & 208,920 & 152,019 & 56,901 & 5.396 & 83.13\% & \textbf{8,911} & 588,672 \\
+\texttt{l2bus} & 64kB & 182,229 & 125,185 & 57,044 & 6.553 & 79.52\% & \textbf{6,571} & 454,336 \\
+\texttt{l2bus} & 128kB & 95,585 & 38,713 & 56,872 & 21.191 & 33.79\% & 30 & 2,240 \\
+\texttt{l2bus} & 256kB & 95,703 & 38,712 & 56,991 & 21.191 & 33.79\% & 30 & 1,920 \\
+\texttt{l2bus} & 512kB & 96,058 & 38,712 & 57,346 & 21.191 & 33.77\% & 30 & 1,920 \\\midrule
+\texttt{membus} & 32kB & \textbf{185,978} & \textbf{128,444} & 57,534 & \textbf{6.387} & 79.95\% & \textbf{35} & 441,064 \\
+\texttt{membus} & 64kB & \textbf{162,205} & \textbf{105,166} & 57,039 & \textbf{7.801} & 75.48\% & \textbf{34} & 283,304 \\
+\texttt{membus} & 128kB & 121,710 & 64,512 & 57,198 & 12.716 & 59.98\% & 30 & 2,240 \\
+\texttt{membus} & 256kB & 121,901 & 64,544 & 57,357 & 12.710 & 59.95\% & 30 & 1,920 \\
+\texttt{membus} & 512kB & 122,309 & 64,576 & 57,733 & 12.704 & 59.92\% & 30 & 1,920 \\\bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{figure}[H]\centering
+\includegraphics[width=0.96\textwidth]{fig4_l2_inversion.png}
+\caption{任务 6b：(a) L2 从 64 KiB 扩至 128 KiB（跨越 99 KB 工作集）时两条曲线交叉反转；(b) $T_{\text{CPU}}$ 在全部 10 点高度恒定，真正退化的是 $T_{\text{accel}}$。}\label{fig:f4}
+\end{figure}
+
+\begin{enumerate}
+  \item \textbf{曲线交叉区间与 99 KB 工作集的对应关系：}如图~\ref{fig:f4}(a)，两条曲线在 \textbf{64 KiB -- 128 KiB} 容量区间发生交叉反转：恰好跨过 \texttt{qnn} 两层权重工作集总大小约 \textbf{99 KB}（$100\,352 + 1\,280 = 101\,632\ \text{B}$）的物理容量门槛！
+  \item \textbf{32kB 下的胜负反转：}在 \texttt{l2-size = 32kB} 时，\textbf{\texttt{membus}（$185\,978$ 拍）反比 \texttt{l2bus}（$208\,920$ 拍）快了 $10.98\%$（节省 $22\,942$ 拍）}；这一结论与默认 256 KiB（\texttt{l2bus} $95\,703$ 领先 \texttt{membus} $121\,901$）\textbf{完全相反}！
+  \item \textbf{（必答）全部 10 点 $T_{\text{CPU}}$ 拆解与动手前猜测的诚实对照：}如表~\ref{tab:t6b_data} 所示，10 个配置点下的 $T_{\text{CPU}}$ 全部紧密收敛在 \textbf{56,872 到 57,733 周期之间，极差变化仅 $861 / 56\,872 =$ 1.51\%}！实测数据\textbf{完全推翻了我动手前的猜测}：原因是我原本只顾虑 CPU 缓存遭污染，却忽略了在 L2 为 32 kB 时 CPU 的活跃私有小缓冲（\texttt{xbat}、\texttt{hbat}、\texttt{acc1} 合计仅几 KB）仍然主要留在 32 kB 私有 L1D 里命中（不怎么用 L2），真正崩塌掉队的是加速器自己通过 L2 分配造成的 $T_{\text{accel}}$ 剧增（从 $38\,712$ 暴涨至 $152\,019$）！
+  \item \textbf{从 L2 Cache 分配策略解释为何 32kB 时加速器自己变慢：}对比 \texttt{l2-size = 32kB} 下的两行计数：\texttt{l2bus} 发生了惊人的 \textbf{8,911 次 \texttt{l2\_misses}} 和 \textbf{588,672 B} 的 DRAM 流量，而 \texttt{membus} 只有 \textbf{35 次 \texttt{l2\_misses}} 和 \textbf{441,064 B} DRAM 流量（低了 $25\%$ DRAM 读写！）。这是因为：32 kB L2 只有 $32\,768 / 64 =$ \textbf{512 行}，远小于 99 KB（$1\,588$ 行）权重；当走 \texttt{l2bus} 时，加速器的 $12\,848$ 次流式读请求全部以 L2 Cache 常规读身份发出并在 L2 中执行\textbf{分配与替换（allocate）}——前脚读入的权重行还未复用就被后脚挤出并顶掉原有刚初始化完留在 L2 里的脏重量行，引发大量额外的回写+重取颠簸，白白塞满 L2 MSHR 与 DRAM 通道；而走 \texttt{membus} 时读请求不经过 L2 分配，仅发一次 \texttt{snoop} 询问后直接把已踢出 L2 的冷行直取 DRAM，既不逐出其余仍驻留在 L2 内的前段权重行（从而 64kB 下留存了近一半，仅 $283\,\text{KB}$ DRAM 流量），又省去大量 L2 分配/逐出写回惩罚！
+  \item \textbf{（必答）一句话总结与芯片设计启示：}将加速器挂载到共享 L2 总线旁\textbf{仅在 L2 有效容量足以容纳核心复用的流式工作集（不引起高失效率替换颠簸）时具有显著优势}；若工作集可能超出共享 L2，流式读分配反而产生自扰与负收益，这解释了为什么现实商用 AI/DMA 加速器要么在片上自建不走一致替换的独立 \textbf{scratchpad（暂存器）}，要么要求互连总线协议为流式读事务提供 \textbf{no-allocate（不分配缓存行）} 提示位。
+\end{enumerate}
+
+\subsubsection{6c：缓存一致性与实际数据来源（\texttt{lab6\_where\_pe/p006}）}
+从 \texttt{out/sweeps/lab6\_where\_pe/p006\_accel-membus\_accel-pe-32/stats.txt} 第二统计块提取原始计数并原样嵌录于 \texttt{results/task6c\_snoop.txt}：
+\begin{verbatim}
+system.accel.bytesRead                         820352
+system.accel.lineReads                          12848
+system.mem_ctrl.readReqs                           30
+system.mem_ctrl.dram.bytesRead::total            1920
+system.membus.snoops                            12848
+system.membus.snoopTraffic                     820352
+\end{verbatim}
+
+\begin{enumerate}
+  \item \textbf{820 KB 数据究竟来自哪里：}加速器通过 \texttt{membus} 发出 \texttt{12,848} 次 64 B 读请求、共读入 \texttt{820,352} 字节，但真正传给内存控制器 DRAM 的仅仅只有 \textbf{30 次请求（1,920 字节，不足 0.24\%！）}；与之严格相等的是 \texttt{system.membus.snoops = 12,848} 与 \texttt{system.membus.snoopTraffic = 820,352}。这表明\textbf{99.76\% 的加速器读取数据实际上直接由上层 CPU 私有/共享 Cache（经一致性 snoop 探测命中后从 256 KiB L2 / 32 KiB L1D 直接前递给总线的脏块或共享副本）供给，根本没有走 DRAM}！
+  \item \textbf{正确表述与任务 3 \texttt{membus} 带宽物理含义修正：}因此“将加速器接入 \texttt{membus} 就等于从主存 DRAM 读数”是错误的；正确表述为\textbf{“接入系统一致主总线 \texttt{SystemXBar}（经全局一致性 \texttt{snoop} 访问当前位于存储层次何处的最新副本，仅当全片 Cache 缺失时才落入 DRAM）”}。这不改变任务 3 的数字大小结论，但彻底修正了对其中 \texttt{membus} $12.710\text{ B/cycle}$ 实测带宽的物理归因——它测出的并非主存 DRAM 物理带宽上限，而是\textbf{经 \texttt{SystemXBar} 跨越全系统一致性 \texttt{snoop} 从 L2 Cache 转交数据（Cache-to-Cache/snoop transfer over SystemXBar）的有效供给带宽}。
+  \item \textbf{（必答）真实硬件行为论证：}该现象\textbf{绝非模拟器建模缺陷，而是现代一致性异构 SoC 的标准正常行为}。因为权重与输入向量是在 ROI 之前由 CPU 核执行 \texttt{init\_weights()} 等普通写入指令生成并填满的，此时最新脏版本自然留在 CPU 的 L1D/L2 Cache 中；当支持硬件缓存一致性的加速器（如业界典型的 \textbf{ARM ACE-Lite} 或 \textbf{CXL.cache / CHI} 事务端口）发起读取时，主总线必须广播 \texttt{snoop} 嗅探 CPU 缓存以确保加速器不会从 DRAM 读到过期旧值，因此由持有脏块的 L2 直接通过一致性互连响应并返回最新数据。
+  \item \textbf{结合 6b 与 6c 的容量前提边界：}“绝大多数数据未访问 DRAM”高度依赖\textbf{工作集（约 99 KB）能装入当前 L2 容量（256 KiB）}这一隐含前提；一旦将 6b 中 L2 砍至 32 KiB，CPU 初始化出的大部权重行早已被逐出到了主存，前提随即瓦解——表~\ref{tab:t6b_data} 中 \texttt{membus} 的 \texttt{dram\_bytes} 立即从 $1\,920\ \text{B}$ 狂涨 230 倍至 \textbf{441,064 B}（此时大部分读请求才真正退化为主存 DRAM 读，从而引发了总耗时翻倍）。
+\end{enumerate}
+
+\section{任务 7：面向架构团队的综合设计建议（限 400 字以内）}
+
+\begin{quote}
+\textbf{架构定案：}推荐 \texttt{pe=32}、\texttt{l2bus} 挂载、\texttt{outstanding=8}，辅以软件 \texttt{batch=2}。
+\textbf{1. 算力：}任务 3 显示 \texttt{l2bus} 下 \texttt{pe} 从 8 扩至 32 周期缩至 $95\,703$（$11.516\times$），扩至 64 收益为 $0.000\%$（撞上 $21.191\text{ B/c}$ 带宽墙），故停于 32。
+\textbf{2. 挂载：}推荐 \texttt{l2bus}，在 \texttt{b=1/2} 较 \texttt{membus} 快 $27.37\%/8.02\%$，但依赖两前提：（a）$I < 2.52$（任务 5 在 \texttt{b=4} 差仅 $0.54\%$）；（b）L2 大于 99 KB（任务 6b 在 32 KiB 逆转慢 $12.3\%$）。
+\textbf{3. 队列：}任务 4 反推往返延迟 $11.26$ 拍，需 \texttt{outstanding=8} 方达满带宽（$N=4$ 差 $10.2\%$，$N\ge 16$ 无增益）。
+\textbf{4. 软件：}须配合 \texttt{batch=2} 夺得最优 $83\,937$ 拍（避免 \texttt{b=8} 挤占缓存），且 \texttt{GO} 与 \texttt{STATUS} 间绝不可省 \texttt{fence ow, ir}（否则静默出错 \texttt{0xf4568400}）。
+
+\textbf{模型局限：}（1）零开销地址翻译忽略了真实 IOMMU 页表遍历延迟；（2）当前周期模型尚未计入硬件面积、功耗及多核并发争用 L2 带宽的代价。
+\end{quote}
+
+\section{思考题解答}
+
+\subsection*{思考题 1：扩展自定义指令 vs 独立总线加速器路线对比与选型判据}
+\addcontentsline{toc}{subsection}{思考题 1：扩展自定义指令 vs 独立总线加速器路线对比与选型判据}
+实验五的 \texttt{dotp8} 自定义指令达到 $4.605\times$（$1\,102\,090 \to 239\,322$ 拍），而本实验加速器达到 $13.130\times$（$83\,937$ 拍），两条路线综合对比见表~\ref{tab:q1_cmp}。
+
+\begin{table}[H]\centering\small
+\caption{思考题 1：自定义指令与独立总线加速器路线五维比较}\label{tab:q1_cmp}
+\begin{tabular}{p{2.4cm}p{5.8cm}p{6.2cm}}\toprule
+对比维度 & 扩展自定义指令（如 \texttt{dotp8}） & 独立总线 DMA 加速器（如 \texttt{Dotp8Accel}） \\\midrule
+硬件集成成本 & 低（复用核内译码、寄存器堆与 L1D/LQ 通路，仅改局部执行单元） & 高（独立状态机、PE 阵列、DMA 主从端口、MMIO 空间及总线一致 snoop 支持） \\
+ISA 与工具链 & 侵入性强（须占编码位、改反汇编/编译器内联汇编，破坏二进制兼容） & ISA 零侵入（通用 Load/Store 访问 MMIO，完全标准 RISC-V 工具链即可驱动） \\
+通用性与粒度 & 高（单条 8 MAC，可穿插于任意通用控制流、分支与标量代码混合调用） & 低（仅适合整层/整块规则张量规则算子，每次调度存在 MMIO/启动门槛） \\
+访存极限带宽 & 受制于核内 LQ 深度、寄存器带宽与 L1 端口数（权重仍需 CPU 逐一搬入） & 脱离核内微结构直接挂靠高宽总线，配合批量复位直接突破核访存墙 \\
+软件栈侵入性 & 轻（局部内联循环替换，无需 OS 驱动或大块非缓存物理地址空间分配） & 重（需内存映射 I/O、显式屏障 \texttt{fence}、缓存一致性维护及批缓冲编排） \\\bottomrule
+\end{tabular}
+\end{table}
+\textbf{工程选型判据：}（1）若负载计算体呈短零碎碎片、需要频繁夹杂复杂控制/分支决策、单次调用规模小且算力与核内寄存器交互频繁，选\textbf{自定义指令}；（2）若负载具备高规则性、大批量张量/矩阵流（如 CNN/MLP 全连接、视频编解码）、访存总量巨大且可一次性卸载成千上万次稳定乘加操作以摊销几十拍驱动启动开销，则应选择\textbf{独立总线加速器}。
+
+\subsection*{思考题 2：IOMMU 虚实地址翻译开销定量估算与摊薄手段}
+\addcontentsline{toc}{subsection}{思考题 2：IOMMU 虚实地址翻译开销定量估算与摊薄手段}
+\textbf{定量估算（\texttt{batch = 1}）：}两层共 8 个样本合计搬运 $820\,352$ 字节，每样本含第一层 \texttt{w1}（$100\,352$ B $\approx 24.5$ 页，跨约 $25\text{--}26$ 个 4 KB 物理页）、\texttt{xbuf}（1 页）与第二层 \texttt{w2}/\texttt{hbuf}（各 1 页）。即便按最低跨页重访策略保守估：每次调用 \texttt{accel\_layer()} 设共跨越约 $25 + 1 = 26$ 页（第一层）及 $1 + 1 = 2$ 页（第二层），每样本需译 28 页，8 样本共计 $224$ 次翻译 $\times 30$ 拍 $=$ \textbf{6,720 周期}（约占任务 3 \texttt{l2bus pe=32} 下 $T_{\text{accel}} = 38\,712$ 拍的 \textbf{17.36\%}）；若最坏按每 64 B 请求均查表（$12\,848 \times 30$）或每层均不缓存页表，则高达 $385\,440$ 拍直接击穿加速器收益！
+\textbf{摊薄手段：}（1）在加速器侧或总线端口配置小型高速 \textbf{IOTLB（I/O TLB）} 并配合软件端使用 \textbf{2 MB 大页（HugePage）} 分配权重张量，99 KB 权重全落入单张大页内（全任务只需翻译 1--2 次即永久命中 IOTLB，开销压至 $< 100$ 拍）；（2）在驱动确认连续大物理内存区（如 DMA 连续分配器 CMA）或与当前取数流水重叠加队列预取下一页表项（Page Walk 与当前 64 B 数据块传输并行重叠）。
+
+\subsection*{思考题 3：只用顺序核验证功能、乱序核只测性能的回归流程漏洞与改进}
+\addcontentsline{toc}{subsection}{思考题 3：验证流程漏洞与改进}
+按该流程，任务 1c 缺失 \texttt{fence} 的错误在高速顺序模型上\textbf{100\% 全数逃逸}，如果后续在乱序模型上仅收集 \texttt{cycles/IPC} 而彻底不校验功能输出 \texttt{checksum}，则该静默错位缺陷甚至会在整个硅前仿真流片前完全漏网，直到\textbf{真实 RTL/硬件板级实测或更晚的集成测试阶段}才惨烈暴露，返工代价极大。
+\textbf{改进验证流程两条具体建议：}（1）在基于乱序核（\texttt{o3}）的性能回归测试流水线中，\textbf{将确定性结果与黄金 \texttt{checksum} 校验强制纳入必检门禁}，绝不允许任何模型跑完只看时间不看结果对错；（2）专门引入带\textbf{乱序/延迟扰动或内存序形式化检查（RVWMO checker / TSAN 风格屏障检测器）}的并行压力测试套件，刻意在 MMIO 读写与核心负载之间制造总线抖动以主动揭露同步缺陷。
+
+\subsection*{思考题 4：\texttt{accel\_macs\_per\_byte} 硬件无关特性与架构探索价值}
+\addcontentsline{toc}{subsection}{思考题 4：accel\_macs\_per\_byte 硬件无关性}
+\texttt{accel\_macs\_per\_byte} 衡量的是在给定算法、网络尺寸与 \texttt{batch} 下，“完成计算总量与必须读取的数据总字节之比”，分子与分母完全只取决于算法数学表达及软件分块/批处理复用意图（例如 \texttt{b1} 永远是 $813\,056 / 820\,352 = 0.9911$）；无论底层更换总线位宽、乘加器数量 \texttt{pe} 还是队列深度，同一份二进制码触发的总工作字节与总 MAC 数纹丝不动。在架构探索最早期（甚至还没写出一行 RTL 或跑通全系统仿真前），这种\textbf{独立于具体微体系结构的软件固有指标（Roofline 横轴 $I$）}让我们直接算出任意候选芯片工艺所能允许的理论效率门槛，从而在纸面筛选阶段就迅速砍掉不现实的算力堆砌方案、准确预判硬件必将卡在带宽墙还是计算墙，大幅缩短探索周转。
+
+\subsection*{思考题 5：非阻塞重叠同步方案设计与任务 6a 数据定量收益}
+\addcontentsline{toc}{subsection}{思考题 5：非阻塞重叠执行方案}
+\textbf{硬件新增机制：}（1）在寄存器中改写或新增非阻塞状态字（如 \texttt{ACC\_STATUS} 立即返回 \texttt{0=空闲/完成 / 1=忙}，或新增完成中断位 \texttt{ACC\_IRQ\_ACK}）与双组命令寄存器快照/浅深度\textbf{命令 FIFO}；（2）在片上存储/缓冲增加两套乒乓（\textbf{Double-Buffer}）输入与结果缓冲区（\texttt{xbat/hbat/acc1} 分设 \texttt{bank 0 / bank 1}），允许加速器在读 A 算第 $k$ 批同时，CPU 安全填充第 $k+1$ 批并处理第 $k-1$ 批结果。
+\textbf{软件伪代码（基于批组流水 Overlap）：}
+\begin{lstlisting}[caption={非阻塞双缓冲流水同步软件端核心伪代码}]
+prepare_batch(0);                // CPU 生成第 0 批样本
+submit_accel_async(0);           // 写参数与 GO + fence ow, ir (不阻塞等待!)
+for (int b = 1; b < num_batches; b++) {
+    prepare_batch(b);            // CPU 生成第 b 批同时加速器算第 b-1 批
+    while (ACC_REG(ACC_STATUS) == 1) ; // 仅在必要交接处极短轻量轮询等待上批结束
+    submit_accel_async(b);       // 立即递交第 b 批
+    postprocess_cpu(b - 1);      // 加速器算 b 时，CPU 并发做前一批 requantize/argmax
+}
+while (ACC_REG(ACC_STATUS) == 1) ;
+postprocess_cpu(num_batches - 1);
+\end{lstlisting}
+\textbf{定量收益估算（结合任务 6a 最优 \texttt{batch=2} 数据）：}总样本数 $8$（4 个批块），每批间 $T_{\text{accel}} = 25\,864$ 拍与 $T_{\text{CPU}} = 58\,073$ 拍中核心中间三拍可近乎完全隐藏并行，只有首批准备与末批收尾不可重叠（占极少百分比约 $1/4$ 的加速段及少许轮询差，约 $5\,000\text{--}7\,000$ 拍）；因此端到端执行时间有望从当前 $83\,937$ 拍下降至约 $\mathbf{63,000\text{--}65,000\text{ 周期}}$，在现有最优点上额外提速 \textbf{1.29$\times$--1.33$\times$}（相对软件基线提升至约 $17.0\times\text{--}17.5\times$）。
+
+\subsection*{思考题 6：实验七预习预测（额外面积预算方向选择与定量收益）}
+\addcontentsline{toc}{subsection}{思考题 6：实验七预习预测}
+若在实验七有充裕额外芯片面积预算分配，\textbf{我的明确选择是优先投资“将 \texttt{requantize}（及跨层缓冲流水/非阻塞协同）整合进硬件并配合双缓冲”，其次确保 \texttt{outstanding >= 8} 且在 \texttt{batch >= 2} 下匹配适当的 \texttt{pe = 64}；而绝不优先盲目翻倍 \texttt{pe}、\texttt{outstanding} 或单加权重的独立 scratchpad}！
+\textbf{定量推导与预期收益数值：}
+\begin{itemize}
+  \item \textbf{排除其余三项的原因：}由任务 3、4、5 实证：在任务 6a 最优点（$83\,937$ 拍）中，\texttt{outstanding = 8} 已达 $100\%$ 饱和，翻倍到 16 带来 \textbf{0\%} 收益；权重在 256 KiB L2 + \texttt{l2bus} + \texttt{batch=2} 下停顿已压至 \textbf{1.30\%}，单纯用面积买昂贵的权重 scratchpad 最多仅抢回不到 $500$ 拍（$< 0.6\%$ 收益）；单纯在 $T_{\text{CPU}} = 58\,073$ 占 $69.19\%$ 时去翻倍 \texttt{pe=32 -> 64}（就算忽略带宽），顶多把 $25\,864$ 减半省 $12\,900$ 拍（总体最多降至 $\sim 71\,000$ 拍，加速仅 $1.18\times$）。
+  \item \textbf{选定硬件融合 \texttt{requantize} + 双缓冲流水后的预期收益：}一方面硬件流水化直接消去了两层间大量片上写入与 CPU 重读 \texttt{acc1 -> hbat} 运算（实测 \texttt{qnn\_accel\_b2} 的大部分 CPU 计算周期源于 128×2 处偏置、移位/ReLU 与数据搬运，加之消除隐藏层后双缓冲重叠），保守估计可把当前死死的 $58\,073$ 拍 CPU 串行瓶颈削减约 $55\%\text{--}65\%$（压至约 \textbf{22,000--26,000 拍}），并且双缓冲直接掩盖近全部加速段（余首尾启动）；总周期预期可从 $83\,937$ 拍剧降至约 \textbf{35,000--42,000 周期}（较实验六最优点实现 \textbf{2.0$\times$--2.4$\times$} 再加速，较基线 \texttt{qnn} 总加速冲上 \textbf{26$\times$--31$\times$}），同时若受限于当前平台无硬件新指令/新端口模型而只在既有框架内调参，则应直接\textbf{加宽宿主 CPU 发射宽度并配合 \texttt{b2/b4}} 去直接强压这 $58\,073$ 拍的 $T_{\text{CPU}}$（留待实验七搜索核验）。
+\end{itemize}
+
+\clearpage
+\appendix
+\section*{附录：实验六全流程自动化脚本与原始校验记录}
+\addcontentsline{toc}{section}{附录：实验六全流程自动化脚本与原始校验记录}
+\begin{lstlisting}[language=bash,caption={lab-6/run.sh 完整自动化实验脚本}]
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd "$(dirname "$0")"
+CSSYS_SETUP_FOR_BUILD=1 source ../setup.sh
+
+# Task 3: Mount point (l2bus / membus) x PE count (8, 16, 32, 64)
+python3 framework/sweep.py --name lab6_where_pe \
+  --bench qnn_accel --bench-args "8 2799" --base "--cpu o3" \
+  --vary accel=l2bus,membus --vary accel-pe=8,16,32,64 --jobs 8
+grep -h checksum out/sweeps/lab6_where_pe/*/run.log | sort -u > results/lab6_where_pe_checksums.txt
+python3 framework/report.py results/lab6_where_pe.csv \
+  insts cycles ipc accel_job_cycles accel_macs_per_cycle \
+  accel_bytes_per_cycle accel_stall_frac accel_job_frac > results/lab6_where_pe_report.txt
+
+# Task 4: Outstanding requests (1, 2, 4, 8, 16, 32) at pe=64
+python3 framework/sweep.py --name lab6_out \
+  --bench qnn_accel --bench-args "8 2799" --base "--cpu o3 --accel-pe 64" \
+  --vary accel=l2bus,membus --vary accel-outstanding=1,2,4,8,16,32 --jobs 12
+grep -h checksum out/sweeps/lab6_out/*/run.log | sort -u > results/lab6_out_checksums.txt
+python3 framework/report.py results/lab6_out.csv \
+  cycles accel_job_cycles accel_bytes_per_cycle accel_macs_per_cycle accel_stall_frac > results/lab6_out_report.txt
+
+# Task 5: Batch size (1, 2, 4, 8) x Mount point at pe=32
+python3 framework/sweep.py --name lab6_batch \
+  --bench qnn_accel --bench-args "8 2799" --base "--cpu o3 --accel-pe 32" \
+  --vary bench=qnn_accel,qnn_accel_b2,qnn_accel_b4,qnn_accel_b8 \
+  --vary accel=l2bus,membus --jobs 8
+grep -Hn checksum out/sweeps/lab6_batch/*/run.log > results/lab6_batch_checksums.txt
+python3 framework/report.py results/lab6_batch.csv \
+  insts cycles accel_bytes accel_macs_per_byte accel_bytes_per_cycle \
+  accel_macs_per_cycle accel_stall_frac accel_job_cycles l1d_misses l2_misses > results/lab6_batch_report.txt
+
+# Task 6b: L2 cache capacity sweep (32kB..512kB) x Mount point at pe=32
+python3 framework/sweep.py --name lab6_l2 \
+  --bench qnn_accel --bench-args "8 2799" --base "--cpu o3 --accel-pe 32" \
+  --vary accel=l2bus,membus --vary l2-size=32kB,64kB,128kB,256kB,512kB --jobs 10
+grep -h checksum out/sweeps/lab6_l2/*/run.log | sort -u > results/lab6_l2_checksums.txt
+python3 framework/report.py results/lab6_l2.csv \
+  cycles accel_job_cycles accel_bytes_per_cycle accel_stall_frac l2_misses dram_bytes > results/lab6_l2_report.txt
+
+# Task 6c: Extract ROI block 2 coherence/snoop/DRAM stats from membus pe=32
+awk '/Begin Simulation Statistics/{n++} n==2' \
+  out/sweeps/lab6_where_pe/p006_accel-membus_accel-pe-32/stats.txt \
+  | grep -E 'accel\.(lineReads|bytesRead)|membus\.snoops|membus\.snoopTraffic|mem_ctrl\.readReqs|dram\.bytesRead::total' \
+  > results/task6c_snoop.txt
+\end{lstlisting}
+
+\begin{lstlisting}[language=,basicstyle=\ttfamily\scriptsize,numbers=none,caption={results/lab6\_batch\_checksums.txt：任务 5 全部 8 配置点原始 checksum 验证记录}]
+out/sweeps/lab6_batch/p000_bench-qnn_accel_accel-l2bus/run.log:29:qnn samples=8 seed=0x00000aef checksum=0x55357a77
+out/sweeps/lab6_batch/p001_bench-qnn_accel_accel-membus/run.log:29:qnn samples=8 seed=0x00000aef checksum=0x55357a77
+out/sweeps/lab6_batch/p002_bench-qnn_accel_b2_accel-l2bus/run.log:29:qnn samples=8 seed=0x00000aef checksum=0x55357a77
+out/sweeps/lab6_batch/p003_bench-qnn_accel_b2_accel-membus/run.log:29:qnn samples=8 seed=0x00000aef checksum=0x55357a77
+out/sweeps/lab6_batch/p004_bench-qnn_accel_b4_accel-l2bus/run.log:29:qnn samples=8 seed=0x00000aef checksum=0x55357a77
+out/sweeps/lab6_batch/p005_bench-qnn_accel_b4_accel-membus/run.log:29:qnn samples=8 seed=0x00000aef checksum=0x55357a77
+out/sweeps/lab6_batch/p006_bench-qnn_accel_b8_accel-l2bus/run.log:29:qnn samples=8 seed=0x00000aef checksum=0x55357a77
+out/sweeps/lab6_batch/p007_bench-qnn_accel_b8_accel-membus/run.log:29:qnn samples=8 seed=0x00000aef checksum=0x55357a77
+\end{lstlisting}
+
+\end{document}

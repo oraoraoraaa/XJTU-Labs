@@ -1,0 +1,232 @@
+\documentclass[10.5pt,a4paper,fontset=mac]{ctexart}
+\usepackage[margin=1.65cm,top=1.35cm,bottom=1.35cm]{geometry}
+\usepackage{graphicx,booktabs,amsmath,float,xcolor,listings,colortbl}
+\usepackage[hidelinks]{hyperref}
+\setCJKmonofont{PingFang SC}
+\graphicspath{{images/}}
+\setlength{\emergencystretch}{2em}
+\setlength{\parskip}{0.2em}
+\renewcommand{\arraystretch}{1.12}
+\pagestyle{empty}
+
+\lstset{language=,basicstyle=\ttfamily\scriptsize,breaklines=true,
+ columns=fullflexible,keepspaces=true,frame=single,numbers=none,
+ aboveskip=0.3em,belowskip=0.3em}
+
+\begin{document}
+
+% ==================== PAGE 1: COVER ====================
+\thispagestyle{empty}
+\begin{center}
+  \vspace*{1.4cm}
+  {\LARGE\bfseries 《计算机系统结构》实验七综合设计报告}\\[0.8em]
+  {\Large\color{blue!65!black} 600 A 面积预算下的 \texttt{qnn} 软硬件协同架构定案与敏感性分析}\\[1.6cm]
+
+  \setlength{\fboxsep}{10pt}
+  \fcolorbox{blue!55!black}{blue!3!white}{%
+  \begin{minipage}{0.86\textwidth}\centering\normalsize
+  \begin{tabular}{rl}
+  \textbf{学生姓名：} & 李祥熙 \\
+  \textbf{学\qquad 号：} & 2234412799 \\
+  \textbf{班\qquad 级：} & 计算机2301 \\
+  \textbf{实验日期：} & 2026年12月15日 \\
+  \textbf{目标负载与参数：} & \texttt{qnn} 量化神经网络推理，\texttt{--options "8 2799"} \\
+  \textbf{学号随机种子：} & \texttt{2799}（\texttt{0x00000aef}，期望输出 \texttt{checksum=0x55357a77}） \\
+  \textbf{优化目标与约束：} & 总面积 $A \le 600.0\ \text{A}$（强制 \texttt{--auto-latency on}）下最小化 ROI 周期 $T$ \\
+  \end{tabular}
+  \end{minipage}}
+\end{center}
+
+\vspace{0.8cm}
+\noindent\textbf{最终定案配置（\texttt{s16}）完整可复现命令行：}
+\begin{lstlisting}
+gem5/build/RISCV/gem5.opt --outdir=out/lab7/s16 framework/cssys_se.py \
+  --cmd bench/bin/riscv/qnn_accel_b4 --options "8 2799" --cpu o3 --auto-latency on \
+  --accel l2bus --accel-pe 96 --accel-outstanding 8 \
+  --width 6 --rob 128 --iq 32 --lq 16 --sq 16 --int-regs 160 --btb-entries 64 --bp tournament \
+  --l1i-size 4kB --l1d-size 16kB --l2-size 128kB --l2-assoc 2 --l2-repl random
+\end{lstlisting}
+
+\vspace{0.6cm}
+\begin{center}
+\textbf{基线（\texttt{base}）与最终定案（\texttt{s16}）及替代优胜方案核心指标总览}\\[0.4em]
+\small
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{lrrrrrrr}\toprule
+配置名称 & 总面积 $A$ & 预算裕量 & ROI 周期 $T$ & 相对基线加速 & 静态+动态能量 $E$ & $ADP\ (A\cdot 10^6\text{cyc})$ & $EDP\ (10^9\ E\cdot\text{cyc})$ \\\midrule
+\texttt{base}（8核纯软件默认基线） & 836.0 A & 超标 236.0 A & 1,101,594 & $1.00\times$ & 43,322,254 E & 920.97 & 47,723.53 \\
+\texttt{s01}（实验六默认核 + 加速器） & 900.0 A & 超标 300.0 A & 95,567 & $11.53\times$ & 3,239,859 E & 86.01 & 309.62 \\
+\textbf{\texttt{s16}（600 A 性能最优定案 ★）} & \textbf{593.6 A} & \textbf{余 6.4 A} & \textbf{70,789} & \textbf{15.56$\times$} & \textbf{1,737,624 E} & \textbf{42.02} & \textbf{123.00} \\
+\texttt{s18}（EDP 能效最优方案） & 589.0 A & 余 11.0 A & 73,709 & $14.95\times$ & 1,360,768 E & 43.42 & \textbf{100.30} \\
+\texttt{s05}（无 L2 最小 ADP 备选） & 393.9 A & 余 206.1 A & 85,986 & $12.81\times$ & 1,965,111 E & \textbf{33.87} & 168.97 \\\bottomrule
+\end{tabular}}
+\end{center}
+
+\vfill
+\begin{center}\footnotesize\color{gray}
+注：全部 18 个搜索点（\texttt{s01..s18}）与附录 C 对照点（\texttt{appc\_X1..X4}）均通过黄金输出验证 \texttt{checksum=0x55357a77}，无一失效。
+\end{center}
+
+\newpage
+% ==================== PAGE 2: 1-PAGE EXECUTIVE SUMMARY ====================
+\thispagestyle{empty}
+\noindent\setlength{\fboxsep}{7pt}%
+\fcolorbox{blue!65!black}{blue!4!white}{\begin{minipage}{\dimexpr\textwidth-2\fboxsep-2\fboxrule\relax}
+\centering{\Large\bfseries 面向 \texttt{qnn} 的 600 A 预算芯片配置定案}
+\end{minipage}}
+\vspace{0.3em}
+
+\noindent\textbf{致项目负责人（非架构背景导读）：}在本评估体系中，“1 A”代表芯片上最小一块标准静态存储器（1 KB SRAM）的面积；芯片硅片总成本被严格封顶在 \textbf{600 A} 以内。“周期数”是任务耗时，越少越快；\textbf{ADP（面积 × 周期数）}是综合面积与速度的经济性指标，越小越划算。本次任务目标是在 \textbf{600 A} 红线内，让 AI 图像识别推理负载 \texttt{qnn} 跑得尽可能快。
+
+\vspace{0.4em}
+\noindent{\large\bfseries 一、最终配置决策（推荐量产方案 \texttt{s16}）}
+\begin{itemize}\setlength{\itemsep}{0.2em}
+  \item \textbf{硬件与软件组合：}采用\textbf{软件“一次喂 4 张图”的批处理（\texttt{qnn\_accel\_b4}）+ 96 单元矩阵乘加加速器（接在二阶缓存旁）+ 精简版 6 发射通用处理器核 + 128 KB 共享二阶缓存（2 路组相联）}。同时将原芯片极少用到的指令缓存（L1I，负责存放程序指令的极速小仓库）从 32 KB 砍到 4 KB，并将过度豪华的分支历史记忆表（BTB，记录程序跳转去向的地址本）从 4096 条减到 64 条。
+  \item \textbf{核心策略本质：}把传统通用处理器里“买大了几乎不用”的缓存与超宽旁路电路省下来的 \textbf{370.4 A} 面积，精准转投给专门算神经网络的硬件加速器与适度扩充的 4 样本批处理，在预算红线内“换赛道”。
+\end{itemize}
+
+\vspace{0.3em}
+\noindent{\large\bfseries 二、支撑该决策的核心数字依据}
+\begin{enumerate}\setlength{\itemsep}{0.2em}
+  \item \textbf{速度暴涨 \textbf{15.56 倍}：}默认原芯片（836.0 A，超预算近 40\%）需要 \textbf{1,101,594 个周期}；本定案耗时压降至 \textbf{70,789 个周期}，不仅在 600 A 内名列第一，而且比实验六中不计面积预算的参考芯片（900.0 A / 95,567 周期）还要快 \textbf{26\%}，功耗与漏电总能耗下降 \textbf{24.9 倍}。
+  \item \textbf{面积精控 \textbf{593.6 A}（合规余 6.4 A）：}精确落于 600 A 红线内，同时将经济性指标 \textbf{ADP 从 920.97 锐降至 42.02}（缩减至原来的 1/22）。
+  \item \textbf{128 KB 缓存卡住关键水位：}该网络权重约 99 KB，配置 128 KB 共享缓存（占 178.5 A）恰能把全部权重留在芯片内部高速转手，避免反复跑到芯片外慢速内存拿数据。
+\end{enumerate}
+
+\vspace{0.3em}
+\noindent{\large\bfseries 三、被放弃的替代方案及定量理由}
+\begin{itemize}\setlength{\itemsep}{0.2em}
+  \item \textbf{路线 1 —— 纯软件调参通用核（\texttt{s02}）：放弃。}即便同样缩到 555.6 A，只靠通用 CPU 逐个算点积仍需 \textbf{1,289,695 周期}（比原芯片慢 17\%，被定案甩开 \textbf{18.2 倍}），因为软件搬运近 100 KB 权重根本跑不出并行度。
+  \item \textbf{路线 2 —— 给 CPU 加一条小专用指令（\texttt{dotp8} 方案 \texttt{s03}）：放弃。}耗时 \textbf{239,602 周期}（533.8 A），比原芯片快了 4.6 倍，但受限于 CPU 取数端口太窄，依然比定案慢 \textbf{3.38 倍}。
+  \item \textbf{路线 3 —— 彻底删掉二阶缓存省面积的无缓存方案（\texttt{s05}）：不作为主速度方案，留作极省钱备胎。}去掉 L2 后面积狂降到 \textbf{393.9 A}（拿下全局最低 ADP = \textbf{33.87}），但由于失去了片内大中转站只能加大批处理并直接从慢速通路取数，耗时回升至 \textbf{85,986 周期}（比定案慢 \textbf{21.5\%}），未能发挥出 600 A 预算下的全部性能上限。
+\end{itemize}
+
+\vspace{0.3em}
+\noindent{\large\bfseries 四、主要风险与推翻定案的模型假设}\\[0.25em]
+\noindent\setlength{\fboxsep}{6pt}%
+\fcolorbox{orange!75!black}{orange!6!white}{\begin{minipage}{\dimexpr\textwidth-2\fboxsep-2\fboxrule\relax}\small
+本评估表最脆弱的一条假设是：\textbf{“1 个 8 位整数乘加器 \texttt{accel\_mac} 等于 1 A 面积”}。定案中 96 个乘加器吃掉了 96 A，仅留出 6.4 A 安全垫。敏感性重算表明：
+\begin{itemize}\setlength{\itemsep}{0.1em}
+  \item 若芯片后端物理设计证明这批乘加器加连线的真实面积开销翻倍（\textbf{2.0 A / 个}，即 2× 悲观情境），定案总面积将立即膨胀到 \textbf{689.6 A}（严重突破 600 A 红线 89.6 A）并失去量产资格；同批带有 128 KB 缓存的大算力方案将全军覆没，此时必须当机立断切换回\textbf{无 L2 缓存的 \texttt{s05} 方案}（重算面积 \textbf{457.9 A} $\le 600$ A，耗时 85,986 周期）。
+  \item 若实际硬件工艺更紧凑（\textbf{0.5 A / 个}，即 0.5× 乐观情境），定案面积降为 \textbf{545.6 A}，不仅依然合法，且可继续追加硬件算力而不改总体架构决策。结论成立边界为：\textbf{单单元实测面积代价不得超过 1.067 A}。
+\end{itemize}
+\end{minipage}}
+
+\newpage
+% ==================== PAGE 3: BASELINE ANALYSIS & SEARCH TABLE ====================
+\section{基线面积/瓶颈拆解与 600 A 预算搜索记录}
+
+\subsection{基线（\texttt{out/lab7/base}）面积分解与硬件冗余诊断}
+运行标准默认乱序核基线 \texttt{qnn}（\texttt{--options "8 2799" --cpu o3}），校验和通过 \texttt{0x55357a77}，但实测总面积达 \textbf{836.0 A}（超出预算 \textbf{236.0 A}），耗时 $T = \mathbf{1,101,594}$ 周期（$5,800,766$ 条指令，$IPC = 5.266$），总能量 $43,322,254\ \text{E}$，$ADP = 920.97$，$EDP = 47,723.53$。各部件明细拆解如下：
+\begin{itemize}\setlength{\itemsep}{0.15em}
+  \item \textbf{通用核（390.5 A，占 46.7\%）：}大头为 8 发射取指/重命名/旁路网络（$3 \times 8^{1.8} = \mathbf{126.7\ A}$）、120 A 固定开销与 4096 项庞大 BTB（\textbf{46.1 A}）。实际上 \texttt{qnn} 绝大部分计算是固定次数的紧密双重内嵌循环，超小循环分支与低指令多样性导致 4096 项 BTB 与宽旁路网络利用率极低。
+  \item \textbf{二阶缓存 L2（359.2 A，占 43.0\%）：}默认 256 KiB / 8 路花费 256 A 数据阵列 + 30.7 A Tag + \textbf{41.0 A 相联度比较器} + \textbf{30.0 A MSHR}。实际上 \texttt{qnn} 总权重仅 99 KiB，L2 容量冗余近 60\%。
+  \item \textbf{一阶缓存 L1I / L1D（各 43.2 A，共 10.4\%）：}ROI 统计块显示 \texttt{icache.overallAccesses = 4,545} 次，而 \texttt{dcache.overallAccesses = 1,641,306} 次——两者悬殊达 \textbf{361 倍}！32 KiB L1I（含 MSHR 等 43.2 A）绝大多数空间处于冷闲置状态。
+\end{itemize}
+\textbf{瘦身腾挪预算策略：}L1I 砍至 \texttt{4kB}（降至 10.6 A，立省 32.6 A）；BTB 砍至 64 项并配 \texttt{bimode}（core 省约 43.5 A）；L2 压至 \texttt{128kB} 2/4 路并用 \texttt{random} 替换省状态位（降至 178.5--183.6 A，省 175.6--180.7 A）；同时核宽从 8 降为 4 或 6（再省 72--146 A）以给专用硬件路线让出充足面积。
+
+\subsection{事前搜索计划（18 点 $\le 20$）与全部仿真记录表}
+搜索预算严格控制在 18 个配置点（$\le 20$ 上限，不含基线与附录 C）：（1）\textbf{基线锚点 1 点}（\texttt{s01}，实验六参考）；（2）\textbf{放弃路线横向对比 2 点}（\texttt{s02} 纯软件与 \texttt{s03} \texttt{dotp8x4c}，验证架构路线边界）；（3）\textbf{核心主攻加速器 12 点}（\texttt{s04..s15}：系统扫描保留 128 KiB L2 + \texttt{l2bus} 与删 L2 + \texttt{membus} 两条结构路线，叠加 \texttt{width = 4/6/8}、\texttt{batch = 2/4/8} 与 \texttt{pe = 32..160}）；（4）\textbf{决赛圈定向微调 3 点}（\texttt{s16..s18}：针对 \texttt{s09} 实测发现 $T_{\text{CPU}}$ 占 $84.7\%$ 而 PE 阵列空闲 $42.7\%$ 的现状，微调分支预测器 \texttt{tournament}、ROB、L1D 与批大小夺优）。全部运行均强制开启 \texttt{--auto-latency on}，18 点逐一通过 \texttt{checksum=0x55357a77} 校验，完整结果见表~\ref{tab:mine}。
+
+\begin{table}[H]\centering\scriptsize\setlength{\tabcolsep}{3.5pt}
+\caption{实验七全部基线与 18 点预算内搜索实测汇总表（\texttt{results/lab7\_mine.csv}，均校验通过 \texttt{0x55357a77}）}\label{tab:mine}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{llrrrrrrrrrr}\toprule
+编号 & 路线及关键差异配置 & \texttt{cycles (T)} & \texttt{insts} & 面积 \texttt{A} & 能量 \texttt{E} & \texttt{ADP} & \texttt{EDP} & \texttt{core} & \texttt{L1I/D} & \texttt{L2} & \texttt{Acc/D8} \\\midrule
+\texttt{base} & \texttt{qnn} 默认 8核 32k/256k & 1,101,594 & 5,800,766 & \cellcolor{red!10}836.0 & 43,322,254 & 920.97 & 47,723.5 & 390.5 & 43.2/43.2 & 359.2 & 0.0 \\
+\texttt{s01} & \texttt{qnn\_accel} 实验六参考 (32pe) & 95,567 & 85,362 & \cellcolor{red!10}900.0 & 3,239,859 & 86.01 & 309.62 & 390.5 & 43.2/43.2 & 359.2 & 64.0 \\
+\texttt{s02} & 路线A \texttt{qnn} W8 128k L2 & 1,289,695 & 5,800,766 & 555.6 & 46,128,300 & 716.55 & 59,491.4 & 318.2 & 10.6/43.2 & 183.6 & 0.0 \\
+\texttt{s03} & 路线B \texttt{dotp8x4c} W6 u4 lat3 & 239,602 & 518,350 & 533.8 & 6,751,998 & 127.89 & 1,617.79 & 264.3 & 10.6/43.2 & 183.6 & 32.0 \\\midrule
+\texttt{s04} & L2 4w W4 b2 pe32 & 88,031 & 85,502 & 477.3 & 1,552,301 & 42.02 & 136.65 & 194.5 & 10.6/24.6 & 183.6 & 64.0 \\
+\texttt{s05} & \textbf{NoL2 membus W6 b8 pe64 (min-ADP)} & 85,986 & 85,263 & \textbf{393.9} & 1,965,111 & \textbf{33.87} & 168.97 & 244.0 & 10.6/43.2 & 0.0 & 96.0 \\
+\texttt{s06} & L2 4w W4 b4 pe96 & 75,083 & 85,354 & 541.3 & 1,355,474 & 40.64 & 101.77 & 194.5 & 10.6/24.6 & 183.6 & 128.0 \\
+\texttt{s07} & L2 4w W4 b8 pe128 & 76,030 & 85,263 & 573.3 & 1,379,099 & 43.59 & 104.85 & 194.5 & 10.6/24.6 & 183.6 & 160.0 \\
+\texttt{s08} & L2 4w W6 b2 pe64 & 81,431 & 85,502 & 558.9 & 1,991,265 & 45.51 & 162.15 & 244.0 & 10.6/24.6 & 183.6 & 96.0 \\
+\texttt{s09} & L2 4w W6 b4 pe96 & 73,056 & 85,354 & 590.9 & 1,792,082 & 43.17 & 130.92 & 244.0 & 10.6/24.6 & 183.6 & 128.0 \\
+\texttt{s10} & L2 4w W8 b2 pe32 & 86,270 & 85,502 & \cellcolor{red!10}601.0 & 2,650,069 & 51.85 & 228.62 & 318.2 & 10.6/24.6 & 183.6 & 64.0 \\
+\texttt{s11} & NoL2 membus W8 b8 pe128 & 84,070 & 85,263 & 532.0 & 2,525,871 & 44.72 & 212.35 & 318.2 & 10.6/43.2 & 0.0 & 160.0 \\
+\texttt{s12} & NoL2 membus W4 b4 pe64 & 107,146 & 85,354 & 325.7 & 1,727,544 & 34.90 & 185.10 & 194.5 & 10.6/24.6 & 0.0 & 96.0 \\
+\texttt{s13} & NoL2 membus W6 b4 pe96 & 99,635 & 85,354 & 425.9 & 2,303,111 & 42.43 & 229.47 & 244.0 & 10.6/43.2 & 0.0 & 128.0 \\
+\texttt{s14} & L2 2w W6 L1D8k b8 pe112 & 74,065 & 85,263 & 592.5 & 1,791,691 & 43.88 & 132.70 & 244.0 & 10.6/15.3 & 178.5 & 144.0 \\
+\texttt{s15} & L2 2w W4 L1D8k b8 pe160 & 74,824 & 85,263 & 590.9 & 1,357,460 & 44.21 & 101.57 & 194.5 & 10.6/15.3 & 178.5 & 192.0 \\\midrule
+\texttt{s16} & \textbf{★冠军：L2 2w W6 rob128 tourn b4 pe96} & \cellcolor{green!12}\textbf{70,789} & 85,354 & \cellcolor{green!12}\textbf{593.6} & 1,737,624 & 42.02 & 123.00 & 251.9 & 10.6/24.6 & 178.5 & 128.0 \\
+\texttt{s17} & L2 2w W6 rob128 iq48 tourn L1D32k b4 pe72 & 72,851 & 85,354 & 592.8 & 1,800,680 & 43.19 & 131.18 & 256.5 & 10.6/43.2 & 178.5 & 104.0 \\
+\texttt{s18} & \textbf{min-EDP：L2 2w W4 rob96 tourn L1D32k b8 pe120} & 73,709 & 85,263 & 589.0 & \cellcolor{blue!10}\textbf{1,360,768} & 43.42 & \cellcolor{blue!10}\textbf{100.30} & 204.7 & 10.6/43.2 & 178.5 & 152.0 \\\bottomrule
+\end{tabular}}
+\end{table}
+
+\newpage
+% ==================== PAGE 4: PARETO, DESIGN DECISION, EDP & APPENDIX C ====================
+\section{帕累托前沿分析、定案裕量与切换 EDP 目标 / 核宽代价讨论}
+
+\begin{figure}[H]\centering
+\includegraphics[width=0.78\textwidth]{fig1_pareto.png}
+\caption{面积-性能帕累托前沿：(a) 全局三条路线对比（纯软件 $\sim$1.29M vs \texttt{dotp8} 240K vs 加速器 70.8K--107K）；(b) 加速器可行域（$A \le 600$ A）放大及全部 Pareto 前沿支配点（\texttt{s12->s05->s11->s06->s18->s09->s17->s16}）。}\label{fig:pareto}
+\end{figure}
+
+\subsection{最终配置定案（\texttt{s16}）机理、预算裕量与优化目标切换（EDP）}
+\begin{enumerate}\setlength{\itemsep}{0.1em}
+  \item \textbf{定案机理与 \textbf{6.4 A} 预算裕量：}由第二阶段对比可见，\texttt{s09}（590.9 A, 73,056 拍）内部仅有 $11,152$ 拍消耗在加速器上（且 42.7\% 周期在等总线），而未卸载的 CPU 部分 $T_{\text{CPU}} = 61,904$ 拍占到总时间 84.7\%！因此第三阶段微调（\texttt{s16}）不继续盲目堆 \texttt{pe} 或加宽至 \texttt{width=8}（旁路网单次暴涨 +74.2 A 使 \texttt{s10} 越线 601.0 A），而是通过把 L2 降为 2 路相联（$-5.1\text{ A}$，对 128 KiB 容纳 99 KiB 工作集几乎无损），换入更强的 \texttt{tournament} 分支预测器（$+3.2\text{ A}$）与 \texttt{rob=128}（$+4.6\text{ A}$）精确攻击 $T_{\text{CPU}}$，一举将周期砍到 \textbf{70,789 拍}（总提速 \textbf{15.56$\times$}），总面积控制在 \textbf{593.6 A}，精准保有 \textbf{6.4 A（1.07\%）合规安全裕量}。
+  \item \textbf{若把优化目标从最小化 $T$ 改为最小化 $EDP = E \cdot T$：}最优配置会立刻从 \texttt{s16}（$EDP = 123.00$）\textbf{切换为 \texttt{s18}（$EDP = 100.30$，$A = 589.0\ \text{A}$，$T = 73,709$ 周期）}！原因是 \texttt{area.py} 中核心每周期动态能量正比于发射宽度（\texttt{width=4} 较 \texttt{width=6} 直降约 33\% 核心每拍能耗），且定案点 CPU 与泄漏合计占能 92.6\%；因此 \texttt{s18} 将核心缩为 \texttt{width=4}（省下 47.2 A 改投 32 KiB L1D 与 \texttt{pe=120 / b8} 压低卸载端），仅牺牲 4.1\% 执行时间便把总能量砍低 21.7\%（$1,737,624 \to 1,360,768\ \text{E}$），斩获全库最低 $EDP$。
+\end{enumerate}
+
+\subsection{附录 C：核宽度在不同路线下的代价对比（\texttt{appc\_X1..X4}，不计入 20 次配额）}
+在统一的裁剪基座（\texttt{rob=96, iq=32, lq=sq=16, regs=160, btb=64, bp=bimode, l1i=4kB, l1d=16kB, l2=128kB/4w}）上对比 \texttt{--width 8} 与 \texttt{--width 4}（\texttt{results/lab7\_appc.csv}），结果如表~\ref{tab:appc} 所示：
+
+\begin{table}[H]\centering\scriptsize\setlength{\tabcolsep}{3.5pt}
+\caption{附录 C 核发射宽度收缩（$8 \to 4$）在纯软件与加速器路线下的性能代价实测}\label{tab:appc}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{llrrrrrrr}\toprule
+编号 & 可执行文件 & 核宽 & \texttt{cycles (T)} & ROI 指令数 & 面积 \texttt{A} & 能量 \texttt{E} & 核幅缩水性能代价 $\Delta T/T_{\text{W8}}$ & 面积节省 \\\midrule
+\texttt{appc\_X1} & \texttt{qnn}（纯软件） & 8 & 1,559,780 & 5,800,766 & 518.3 A & 50,619,600 & \textbf{+18.60\%}（慢 +290,149 拍） & 基准 W8 \\
+\texttt{appc\_X2} & \texttt{qnn}（纯软件） & 4 & 1,849,929 & 5,800,766 & 419.6 A & 35,121,099 & （纯软件损失巨大） & $-98.7\ \text{A}$ \\\midrule
+\texttt{appc\_X3} & \texttt{qnn\_accel\_b2} (\texttt{l2bus, pe=32}) & 8 & 85,926 & 85,502 & 582.3 A & 2,624,840 & \textbf{+2.53\%}（仅慢 +2,177 拍） & 基准 W8 \\
+\texttt{appc\_X4} & \texttt{qnn\_accel\_b2} (\texttt{l2bus, pe=32}) & 4 & 88,103 & 85,502 & 483.6 A & 1,557,546 & （几乎用不到 8 发射！） & $-98.7\ \text{A}$ \\\bottomrule
+\end{tabular}}
+\end{table}
+
+\noindent\textbf{物理机理（结合 67.8 倍指令数落差）：}纯软件有 $5.80\times 10^6$ 条指令且主体为极高 ILP 的权重加载与点积循环展开，8 发射能同时并行发射多条访存与乘加，核宽砍半即损失 \textbf{18.60\%} 性能；而卸载后仅剩 $85,502$ 条指令，高并行的点积被加速器整包抽走，宽发射窗口被迫仅仅服务于串行依赖强的伪随机链（\texttt{rng\_i8}）、逐层重排重定量、\texttt{argmax} 以及不可乱序重排的 MMIO \texttt{fence} 等待区间，因而核宽从 8 砍至 4 仅损失 \textbf{2.53\%}（却立省 98.7 A 面积与 40.7\% 能耗），这正是本定案拒绝 8 发射、选择 4--6 发射的核心定量依据。
+
+\newpage
+% ==================== PAGE 5: SENSITIVITY ANALYSIS & APPENDIX ====================
+\section{模型系数敏感性分析（\texttt{accel\_mac} = 0.5× / 2.0×）与结论边界}
+
+\subsection{质疑具体系数：\texttt{accel\_mac = 1.0 A} 的物理合理性}
+\texttt{area.py} 假设每 1 个 int8 乘累加单元等于 \texttt{1.0 A}（1 KB 6T-SRAM 数据阵列约 67,000 管）。实际上 7 nm 下一个 8×8 bit 乘法器加 32 bit 累加器仅约 1,000--1,500 门（约 $0.05\text{--}0.15\ \text{A}$）；即便计入片上本地输入行缓冲、PE 间互联多路器与分布网络，真实等价面积也高度依赖阵列结构——紧致脉动阵列可低至 $\sim 0.3\text{--}0.5\ \text{A}$，而若包含复杂广播仲裁或高冗余路由寄存器则可能上浮至 $\sim 1.5\text{--}2.0\ \text{A}$。本文不重新仿真，直接在同一组运行结果上将 \texttt{framework/area.py} 中 \texttt{accel\_mac} 分别改作 $0.5\times$ 与 $2.0\times$ 重新称重（改完已还原并验证 \texttt{git diff} 为空），结果见表~\ref{tab:sens} 与图~\ref{fig:sens}。
+
+\begin{figure}[H]\centering
+\includegraphics[width=0.78\textwidth]{fig2_breakdown_sens.png}
+\caption{(a) 典型配置各部件面积拆解；(b) \texttt{accel\_mac} 取 0.5× / 1.0× / 2.0× 时重算面积变化——2.0× 情境下全部高算力 L2 方案突破 600 A 红线，\texttt{s05} 翻盘胜出。}\label{fig:sens}
+\end{figure}
+
+\begin{table}[H]\centering\scriptsize\setlength{\tabcolsep}{4pt}
+\caption{\texttt{accel\_mac} 系数 0.5× / 1.0× / 2.0× 重算面积（A）与 600 A 约束下最优选变化（无重新仿真）}\label{tab:sens}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{llrr|rr|rr|l}\toprule
+编号 & 核心配置摘要 & \texttt{cycles (T)} & \texttt{pe} & \texttt{0.5×} 面积 & \texttt{0.5×} 合法 & \texttt{1.0×} 基准 & \texttt{2.0×} 面积 & \texttt{2.0×} 约束判定与结论变化 \\\midrule
+\texttt{s16} & L2 2w W6 \texttt{b4 pe96} & \textbf{70,789} & 96 & \textbf{545.6 A} & 合法 ($\star$ 冠军) & \textbf{593.6 A} & \cellcolor{red!10}689.6 A & \textbf{超标 +89.6 A 淘汰！} \\
+\texttt{s18} & L2 2w W4 \texttt{b8 pe120} & 73,709 & 120 & 529.0 A & 合法 (EDP 优) & 589.0 A & \cellcolor{red!10}709.0 A & 超标 +109.0 A 淘汰 \\
+\texttt{s17} & L2 2w W6 \texttt{b4 pe72} & 72,851 & 72 & 556.8 A & 合法 & 592.8 A & \cellcolor{red!10}664.8 A & 超标 +64.8 A 淘汰 \\
+\texttt{s09} & L2 4w W6 \texttt{b4 pe96} & 73,056 & 96 & 542.9 A & 合法 & 590.9 A & \cellcolor{red!10}686.9 A & 超标 +86.9 A 淘汰 \\
+\texttt{s06} & L2 4w W4 \texttt{b4 pe96} & 75,083 & 96 & 493.3 A & 合法 & 541.3 A & \cellcolor{red!10}637.3 A & 超标 +37.3 A 淘汰 \\
+\texttt{s04} & L2 4w W4 \texttt{b2 pe32} & 88,031 & 32 & 461.3 A & 合法 & 477.3 A & 509.3 A & 合法，但慢于 \texttt{s05}（+2.4\%） \\
+\texttt{s05} & \textbf{NoL2 membus W6 \texttt{b8 pe64}} & \textbf{85,986} & 64 & 361.9 A & 合法 & 393.9 A & \cellcolor{green!12}\textbf{457.9 A} & \textbf{2.0× 新晋总冠军（457.9 A）！} \\
+\texttt{s03} & \texttt{dotp8x4c} W6 u4 lat3 & 239,602 & 0 & 533.8 A & 合法 & 533.8 A & 533.8 A & 不受系数影响，仍慢 \texttt{s05} 2.79× \\\bottomrule
+\end{tabular}}
+\end{table}
+
+\noindent\textbf{敏感性结论与适用边界：}
+（1）在乐观端（\texttt{0.5×}），\texttt{s16} 面积降至 545.6 A（余 54.4 A 裕量），在已测候选集中依然蝉联冠军，甚至允许在 $A \le 600$ A 内继续扩配 L1D 而不改变“保留 128 KiB L2 + \texttt{b4} 加速器”的总体决策；
+（2）在悲观端（\texttt{2.0×}），由于 \texttt{s16} 包含 96 个 PE 而初始裕量仅 6.4 A，其理论失效边界为 $593.6 + 96(c - 1.0) \le 600.0 \implies \mathbf{accel\_mac \le 1.067\ A}$！一旦物理代价高于 $1.07\ \text{A}$（于 \texttt{2.0×} 下涨到 689.6 A），所有带 128 KiB L2 的大算力方案（\texttt{s06/s09/s14/s15/s16/s17/s18}）全数出局，最优配置会发生\textbf{架构级迁移}：必须转而采用砍掉 178.5 A 共享 L2、凭借高批处理（\texttt{b8}）规避缓存依赖的\textbf{无 L2 方案 \texttt{s05}}（$457.9\ \text{A}$，\textbf{85,986 周期}），或作为保守折中降级到低配 \texttt{s04}（509.3 A，88,031 周期）。
+
+\subsection*{附录：所有引用实验输出目录与验证文件索引（仓库路径 \texttt{Computer-System/lab-7/}）}
+\addcontentsline{toc}{subsection}{附录：输出目录与验证文件索引}
+{\scriptsize
+\begin{itemize}\setlength{\itemsep}{0.1em}
+  \item \textbf{基线与预算内搜索（19 目录）：}\texttt{out/lab7/base}、\texttt{out/lab7/s01} 至 \texttt{out/lab7/s18}（其中最优定案为 \texttt{out/lab7/s16}，最小 EDP 为 \texttt{out/lab7/s18}，最小 ADP 为 \texttt{out/lab7/s05}）。
+  \item \textbf{附录 C 核宽实验（4 目录）：}\texttt{out/lab7/appc\_X1}、\texttt{out/lab7/appc\_X2}、\texttt{out/lab7/appc\_X3}、\texttt{out/lab7/appc\_X4}。
+  \item \textbf{导出统计、敏感性与校验记录：}\texttt{results/lab7\_mine.csv}、\texttt{results/champion\_area.txt}、\texttt{results/lab7\_appc.csv}、\texttt{results/lab7\_sens\_0.5x.csv}、\texttt{results/lab7\_sens\_2.0x.csv}、\texttt{results/lab7\_checksums.txt}（22 条全过 \texttt{0x55357a77}），脚本 \texttt{run\_search.sh} 与 \texttt{plot\_lab7.py}。
+\end{itemize}
+}
+
+\end{document}

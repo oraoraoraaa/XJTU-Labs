@@ -1,0 +1,1 @@
+MD5 (../bench/bin/riscv/qnn) = d21731525914db3f761429cf94934e79
